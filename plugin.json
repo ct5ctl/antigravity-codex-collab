@@ -1,8 +1,8 @@
 {
   "name": "codex-collab",
   "displayName": "Codex Collaboration",
-  "description": "Task-driven Gemini + OpenAI Codex multi-model collaboration for Antigravity: handles small tasks solo, and orchestrates plan-first workflows with difficulty-based model selection, isolated execution, and cross-model adversarial review on Windows (WSL2), macOS, and Linux.",
-  "version": "1.0.0",
+  "description": "Task-driven Gemini + OpenAI Codex multi-model collaboration for Antigravity: small tasks solo, unbiased dual-proposal planning, difficulty-based model selection, isolated worktree execution, two-tier adversarial review with 2-round stop-loss, and mechanical error-ratchet verification across Windows (WSL2), macOS, and Linux.",
+  "version": "1.1.0",
   "author": {
     "name": "ct5ctl",
     "url": "https://github.com/ct5ctl"
@@ -14,8 +14,8 @@
   },
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Collaborate with Codex on this feature: propose a plan and let me pick the Codex model tier first",
-    "Run an adversarial Codex code review on my uncommitted changes for subtle logic and edge-case bugs",
-    "Debug this tricky issue together: cross-check root-cause hypotheses with Codex before editing"
+    "Collaborate with Codex on this feature: run an unbiased plan check and let me pick the Codex model tier",
+    "Run a two-tier adversarial Codex review on my uncommitted changes (blocking issues with trigger paths only)",
+    "Debug this stubborn issue with Codex: cross-check root-cause hypotheses and lock the fix with a regression test"
   ]
 }

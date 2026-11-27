@@ -1,11 +1,11 @@
 ---
 name: codex-collab
 description: >-
-  Delegate code reviews, second-opinion architecture/algorithm checks, hard bug
-  investigations, or isolated implementation subtasks to OpenAI Codex CLI
-  (automatically running via WSL2 on Windows, or natively on macOS/Linux). Use
-  when the user asks Gemini to consult Codex/GPT, run an adversarial code
-  review, delegate coding work to Codex, or continue an earlier Codex thread.
+  Delegate unbiased architecture/plan checks, two-tier adversarial code reviews,
+  hard bug investigations, or isolated implementation subtasks to OpenAI Codex
+  CLI (via WSL2 on Windows, or natively on macOS/Linux). Use when the user asks
+  Gemini to consult Codex/GPT, run a cross-model code review, delegate coding
+  work to Codex, or continue an earlier Codex thread.
 ---
 
 # Codex Collaboration Skill (Cross-Platform)
@@ -22,75 +22,84 @@ Locate the script directory relative to this `SKILL.md` file (`./scripts/`):
 - **macOS / Linux (native Codex CLI)**:
   `./scripts/invoke-codex.sh` (or `python3 ./scripts/codex_bridge.py`)
 
-Both wrappers share the same backend (`./scripts/codex_bridge.py`), handling
-Windows-to-WSL path translation, UTF-8 multiline/Unicode prompts, JSONL
-`thread_id` extraction, token usage reporting, and lightweight audit logging
+Both wrappers call `./scripts/codex_bridge.py` (Python 3 stdlib only), handling
+Windows-to-WSL path translation, UTF-8 prompts, built-in structured presets,
+JSONL `thread_id` extraction, token usage reporting, and audit logging
 (`~/.codex/antigravity-runs/history.jsonl`).
 
 ## Model & Reasoning Effort Tiers
 
-Before every new Codex invocation, confirm the plan and let the user choose from
-3–4 `(model, effort)` options suited to the task difficulty (recommending the
-best quality-to-efficiency balance):
+Before every new Codex invocation, confirm the plan, division of labor, and
+let the user pick from 3–4 `(model, effort)` options matched to task difficulty:
 
 - **Light / Fast**: `gpt-6-luna` (`medium`) or `gpt-6.2-sol` (`low`)
-- **Balanced (Go-To)**: `gpt-6.2-sol` (`medium` or `high`)
-- **Deep / Heavy**: `gpt-6.2-astra` (`medium` or `high`; `xhigh` for extreme cases)
+- **Balanced (Go-To)**: `gpt-6.2-sol` (`medium` or `high` — best cost-performance for daily coding & code review)
+- **Deep / Heavy**: `gpt-6.2-astra` (`medium` or `high`; `xhigh` for high-stakes algorithms, auth/money, or extreme bugs)
 - Supported effort values: `low`, `medium`, `high`, `xhigh`, `max`, `ultra`.
+
+## Built-In Prompt Presets (`-Preset` / `--preset`)
+
+Use optional presets to enforce clean, high-signal Codex output automatically:
+
+- **`plan`**: Unbiased independent proposal — instructs Codex to propose its own design from raw requirements + verified context, tag unverified assumptions as `[SPECULATION]`, and list concrete trade-offs. *(Never include Gemini's draft when using `plan`.)*
+- **`review`**: Two-tier adversarial review — splits findings strictly into **Blocking** (real failures with concrete trigger paths) vs. **Non-Blocking** (optional improvements/nits), preventing infinite review loops.
+- **`debug`**: Root-cause analysis — ranks hypotheses by likelihood with exact `file:line` evidence and minimal verification commands before proposing fixes.
 
 ## Supported Modes
 
 ### 1. `ask` (Read-only consultation — default)
-Use for second opinions, algorithm/math verification, debugging hypotheses, or
-targeted file analysis without mutating the workspace.
+Use for unbiased dual-proposal planning (`-Preset plan`), debugging diagnosis
+(`-Preset debug`), or algorithm/math verification without modifying files.
 
 **Windows (PowerShell):**
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File "<skill-dir>\scripts\invoke-codex.ps1" `
-  -Mode ask -Workdir "<project-path>" -Model gpt-6.2-sol -Effort medium `
-  -Prompt "<focused question & exact file list>"
+  -Mode ask -Preset plan -Workdir "<project-path>" -Model gpt-6.2-sol -Effort high `
+  -Prompt "<user's raw requirements & verified code background>"
 ```
 
 **macOS / Linux:**
 ```bash
 bash "<skill-dir>/scripts/invoke-codex.sh" \
-  --mode ask --workdir "<project-path>" --model gpt-6.2-sol --effort medium \
-  --prompt "<focused question & exact file list>"
+  --mode ask --preset plan --workdir "<project-path>" --model gpt-6.2-sol --effort high \
+  --prompt "<user's raw requirements & verified code background>"
 ```
 
-### 2. `review` (Adversarial Git diff review — read-only)
-Use to catch subtle logic bugs, edge cases, regressions, or ML/research pitfalls.
+### 2. `review` (Two-tier adversarial Git diff review — read-only)
+Recommended model: `gpt-6.2-sol` (`high` or `medium`); escalate to `xhigh` or
+`gpt-6.2-astra` only for high-stakes modules (auth, billing, core ML/training).
 
 **Windows (PowerShell):**
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File "<skill-dir>\scripts\invoke-codex.ps1" `
-  -Mode review -Workdir "<git-repo-path>" -Uncommitted -Model gpt-6.2-sol -Effort medium `
-  -Prompt "Focus on correctness, subtle logic bugs, edge cases, and readability."
+  -Mode review -Preset review -Workdir "<git-repo-path>" -Uncommitted -Model gpt-6.2-sol -Effort high `
+  -Prompt "Review for correctness, edge cases, and regressions."
 ```
 
 **macOS / Linux:**
 ```bash
 bash "<skill-dir>/scripts/invoke-codex.sh" \
-  --mode review --workdir "<git-repo-path>" --uncommitted --model gpt-6.2-sol --effort medium \
-  --prompt "Focus on correctness, subtle logic bugs, edge cases, and readability."
+  --mode review --preset review --workdir "<git-repo-path>" --uncommitted --model gpt-6.2-sol --effort high \
+  --prompt "Review for correctness, edge cases, and regressions."
 ```
 Optional diff scope flags: `-Base main` / `--base main` or `-Commit <sha>` / `--commit <sha>`.
 
 ### 3. `edit` (Scoped implementation / bugfix — `workspace-write`)
-Use after user confirmation to delegate scoped coding work. Prefer `-Worktree`
-/ `--worktree` to isolate edits in a Codex-managed Git worktree.
+Always verify all factual premises in the codebase before delegating (Codex
+executes literal premises strictly). Prefer `-Worktree` / `--worktree` to
+isolate edits cleanly.
 
 **Windows (PowerShell):**
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File "<skill-dir>\scripts\invoke-codex.ps1" `
-  -Mode edit -Workdir "<project-path>" -Model gpt-6.2-sol -Effort medium `
+  -Mode edit -Workdir "<project-path>" -Worktree -Model gpt-6.2-astra -Effort high `
   -PromptFile "<path-to-utf8-brief.md>"
 ```
 
 **macOS / Linux:**
 ```bash
 bash "<skill-dir>/scripts/invoke-codex.sh" \
-  --mode edit --workdir "<project-path>" --model gpt-6.2-sol --effort medium \
+  --mode edit --workdir "<project-path>" --worktree --model gpt-6.2-astra --effort high \
   --prompt-file "<path-to-utf8-brief.md>"
 ```
 
@@ -101,26 +110,26 @@ and prompt cache.
 **Windows (PowerShell):**
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File "<skill-dir>\scripts\invoke-codex.ps1" `
-  -Mode resume -Workdir "<project-path>" -ThreadId "<UUID>" -Model gpt-6.2-sol -Effort medium `
+  -Mode resume -Workdir "<project-path>" -ThreadId "<UUID>" -Model gpt-6.2-sol -Effort high `
   -Prompt "<follow-up feedback or test output>"
 ```
 
 **macOS / Linux:**
 ```bash
 bash "<skill-dir>/scripts/invoke-codex.sh" \
-  --mode resume --workdir "<project-path>" --thread-id "<UUID>" --model gpt-6.2-sol --effort medium \
+  --mode resume --workdir "<project-path>" --thread-id "<UUID>" --model gpt-6.2-sol --effort high \
   --prompt "<follow-up feedback or test output>"
 ```
 
-### Optional Environment Overrides (Windows)
-- `-Distro <name>` or `$env:CODEX_WSL_DISTRO`: Target a specific WSL2 distro (defaults to your default WSL distro).
+### Optional Flags & Environment Overrides
+- `-Distro <name>` or `$env:CODEX_WSL_DISTRO`: Target a specific WSL2 distro on Windows (defaults to the system default WSL distro).
 - `-NativeWindows`: Run native Windows `codex` instead of WSL2.
-- `-PromptFile <file>` / `--prompt-file <file>`: Recommended for long briefs, diffs, or error logs.
+- `-PromptFile <file>` / `--prompt-file <file>`: Recommended for long briefs, diffs, or logs.
 
 ## Guardrails (Mandatory)
 
-1. **Focused Context Handoff**: Digest large repos/logs first and pass exact file paths, constraints, and minimal repro snippets.
-2. **Single-Writer Rule**: Never edit the same files concurrently while Codex runs in `edit` mode. Verify `git diff` and tests after Codex finishes, or isolate with `-Worktree` / `--worktree`.
-3. **Anti-Loop Cap (Max 3 Rounds)**: Cap automated back-and-forth at at most 3 rounds per subtask; escalate to the user with both analyses if unresolved.
-4. **Safety**: Never delegate destructive deletion of data/checkpoints, killing unknown processes, or plaintext credentials.
-5. **Transparency**: Always include the model/effort used and returned `thread_id` so the user can inspect or continue directly via `codex resume <thread_id>`.
+1. **Verify Premises Before Dispatching**: Check actual files/data first so Codex never executes a wrong assumption literally.
+2. **Unbiased Planning**: When using `ask -Preset plan`, pass raw user requirements + facts only — never feed Gemini's own draft.
+3. **2-Round Review Stop-Loss**: Enforce two-tier review (`Blocking` with concrete trigger paths vs. `Non-Blocking`). Stop and escalate to the user if unresolved after 2 review rounds (max 3 total automated rounds per subtask).
+4. **Single-Writer Rule & Error-Ratchet**: Never edit the same files concurrently with Codex `edit`; after fixing any real bug caught in review, lock it with a guard test or type check whenever feasible.
+5. **Translate & Report `thread_id`**: Verify diffs/tests yourself, translate Codex's dense output into concise user-friendly findings, and always report the model/effort + `thread_id` (`codex resume <thread_id>`).

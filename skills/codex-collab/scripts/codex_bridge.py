@@ -15,6 +15,31 @@ import subprocess
 import sys
 import tempfile
 
+PRESET_PREAMBLES: dict[str, str] = {
+    "plan": (
+        "[COLLABORATION CONTRACT — UNBIASED PROPOSAL]\n"
+        "1. Form your own independent technical proposal from the user's requirements and verified codebase context.\n"
+        "2. Explicitly label any unverified assumption as [SPECULATION] so the orchestrator can verify it against code/data.\n"
+        "3. Lead with a concise executive recommendation, concrete interfaces/steps, and key trade-offs.\n\n"
+    ),
+    "review": (
+        "[COLLABORATION CONTRACT — TWO-TIER ADVERSARIAL REVIEW]\n"
+        "Classify every finding strictly into two sections:\n"
+        "1. BLOCKING ISSUES: Only concrete defects causing real failures (incorrect calculations/math, data loss/corruption, "
+        "auth/privilege bypass, wrong outbound messages, broken builds/training runs, or silent regressions). "
+        "For EACH blocking issue, you MUST cite exact file:line and explain the concrete trigger path. "
+        "Do NOT mark speculative multi-coincidence edge cases as blocking.\n"
+        "2. NON-BLOCKING SUGGESTIONS: Optional improvements, refactors, or minor style notes.\n"
+        "If no blocking issues exist, explicitly state: VERDICT: PASS (0 blocking issues).\n\n"
+    ),
+    "debug": (
+        "[COLLABORATION CONTRACT — ROOT-CAUSE DIAGNOSIS]\n"
+        "1. Rank the top root-cause hypotheses by likelihood, citing exact file:line or log evidence.\n"
+        "2. Explicitly flag any premise in the prompt that contradicts the codebase instead of assuming it is true.\n"
+        "3. Provide minimal, concrete verification commands to confirm the root cause before editing.\n\n"
+    ),
+}
+
 
 def is_wsl() -> bool:
     if platform.system() != "Linux":
@@ -108,6 +133,7 @@ def extract_errors(events: list[dict]) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run OpenAI Codex CLI with structured output.")
     parser.add_argument("--mode", choices=["ask", "review", "edit", "resume"], default="ask")
+    parser.add_argument("--preset", choices=["", "plan", "review", "debug"], default="")
     parser.add_argument("--workdir", default=".")
     parser.add_argument("--prompt", default="")
     parser.add_argument("--prompt-file", default="")
@@ -139,6 +165,14 @@ def main() -> int:
         pf = to_runtime_path(args.prompt_file, wsl_env)
         with open(pf, "r", encoding="utf-8") as f:
             prompt = f.read()
+
+    effective_preset = args.preset
+    if not effective_preset and args.mode == "review" and not prompt.strip():
+        effective_preset = "review"
+
+    if effective_preset:
+        preamble = PRESET_PREAMBLES[effective_preset]
+        prompt = preamble + (prompt.strip() or "Review the target changes carefully.")
 
     if args.mode in ("ask", "edit", "resume") and not prompt.strip():
         print("ERROR: prompt is required for mode=" + args.mode, file=sys.stderr)
@@ -225,6 +259,7 @@ def main() -> int:
             "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
             "runtime": "wsl2" if wsl_env else platform.system().lower(),
             "mode": args.mode,
+            "preset": effective_preset or "none",
             "model": args.model or "default",
             "effort": args.effort or "default",
             "workdir": workdir,
@@ -239,6 +274,8 @@ def main() -> int:
         print("=== CODEX RESULT ===")
         print(f"runtime: {'wsl2' if wsl_env else platform.system().lower()}")
         print(f"mode: {args.mode}")
+        if effective_preset:
+            print(f"preset: {effective_preset}")
         if args.model:
             print(f"model: {args.model}")
         if args.effort:

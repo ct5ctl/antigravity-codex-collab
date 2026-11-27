@@ -6,15 +6,17 @@
 
 ## 核心特性
 
-- **大小任务自动路由**：小任务（单/双文件改动、常规排错、脚本与日志查看）由 Gemini 直接极速完成；跨模块大功能、核心算法、疑难 Bug 或你主动要求协同时自动启动双模型协作。
-- **计划确认 + 按难度选模型（一次问完）**：每次新调用 Codex 前，Gemini 会把「简短计划与分工」和「3~4 档 `(模型, 推理强度)` 选项（标出质量与性价比均衡的推荐档）」合并在**同一条交互卡片**中让你确认，既省心又可控。
+- **大小任务自动路由**：小任务（单/双文件改动、常规排错、脚本与日志查看）由 Gemini 直接极速完成；成块独立大模块、核心算法、疑难 Bug 或你主动要求协同时自动启动双模型协作。
+- **计划确认 + 按难度选模型（一次问完）**：每次新调用 Codex 前，Gemini 会把「简短计划与分工」和「3~4 档 `(模型, 推理强度)` 选项（标出质量与性价比均衡的推荐档）」合并在**同一条交互卡片**中让你确认。
+- **无偏见独立双方案（`--preset plan`）**：重大架构决策时只给 Codex 喂用户原始需求和核实后的代码背景，不喂 Gemini 草稿，避免互相附和；标记 `[SPECULATION]` 的推测必须查实后才进方案。
+- **两级对抗式审查 + 2 轮止损（`--preset review`）**：严格区分**阻断项**（必须说清具体触发路径）与**非阻断建议**，最多审查 2 轮即交由人类拍板，防止无限返工；修完真实 Bug 优先用单测/类型检查机械化锁死防复发。
 - **任务驱动的自适应工作流**：
   - **常规大任务（功能开发 / 重构）**：按任务特性灵活选择「Gemini 规划验收 + Codex `edit` 实现」或「Gemini 实现 + Codex `review` 对抗式审查」。
-  - **核心算法 / 科研实验 / 疑难 Bug**：方案/根因 `ask` 互审 → 单写者实现 + 冒烟测试 → 跨模型对抗式 `review` 复审。
+  - **核心算法 / 科研实验 / 疑难 Bug**：无偏见方案/根因 `ask` 互审（`plan`/`debug` 预设）→ 单写者实现 + 冒烟测试 → 跨模型两级 `review` 复审。
 - **真正全平台零配置**：
   - **Windows**：默认自动调用本机默认 **WSL2** 发行版内的 Codex CLI（彻底避开 PowerShell 转义、UTF-8 编码和 Windows 依赖问题），自动互转 Windows/WSL 路径；也支持 `-NativeWindows` 走原生 Windows。
   - **macOS / Linux**：直接原生调用本地 `codex` CLI，纯 Python 3 标准库实现，零第三方依赖。
-- **多轮续聊与安全护栏**：自动提取 `thread_id` 支持 `resume` 复用上下文与 Prompt 缓存；支持 `--worktree` 隔离修改；自动往返上限 3 轮防死循环；所有调用自动记录至 `~/.codex/antigravity-runs/history.jsonl`，随时可在终端用 `codex resume <thread_id>` 亲自接管。
+- **多轮续聊与防粗心护栏**：派活前强制核实前提、自动提取 `thread_id` 支持 `resume` 复用缓存、支持 `--worktree` 隔离修改、自动将 Codex 晦涩报告翻译成清晰结论，所有调用记录至 `~/.codex/antigravity-runs/history.jsonl`。
 
 ## 前置准备
 
@@ -68,6 +70,14 @@ git clone https://github.com/ct5ctl/antigravity-codex-collab.git ~/.gemini/confi
   ```powershell
   $env:CODEX_WSL_DISTRO = "Ubuntu-24.04"
   ```
+
+## 运行单元测试
+
+仓库自带零依赖标准库单元测试（覆盖路径转换、Preset 注入、JSONL 解析与错误兜底）：
+
+```bash
+python3 -m unittest discover -s tests -v
+```
 
 ## 开源协议
 

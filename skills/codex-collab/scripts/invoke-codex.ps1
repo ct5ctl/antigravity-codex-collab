@@ -2,6 +2,9 @@ param(
     [ValidateSet("ask", "review", "edit", "resume")]
     [string]$Mode = "ask",
 
+    [ValidateSet("", "plan", "review", "debug")]
+    [string]$Preset = "",
+
     [string]$Workdir = ".",
 
     [string]$Prompt = "",
@@ -59,6 +62,8 @@ try {
     $bridgeArgs = @(
         "--mode", $Mode
     )
+
+    if ($Preset) { $bridgeArgs += @("--preset", $Preset) }
 
     if ($NativeWindows) {
         $bridgeArgs += @("--workdir", $resolvedWorkdir)
