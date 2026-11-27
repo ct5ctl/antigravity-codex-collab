@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="28" y1="28" x2="228" y2="228" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="55%" stop-color="#4F46E5"/>
+      <stop offset="100%" stop-color="#0D9488"/>
+    </linearGradient>
+    <linearGradient id="ringGrad" x1="56" y1="56" x2="200" y2="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0F2FE"/>
+      <stop offset="100%" stop-color="#99F6E4"/>
+    </linearGradient>
+  </defs>
+  <!-- Square rounded container with ~11% margin for clean light/dark theme contrast -->
+  <rect x="28" y="28" width="200" height="200" rx="48" fill="url(#bgGrad)"/>
+  <rect x="28" y="28" width="200" height="200" rx="48" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="4"/>
+
+  <!-- Interlocking collaboration arcs -->
+  <path d="M84 148C72 126 79 96 102 83C121 72 145 76 159 91" stroke="url(#ringGrad)" stroke-width="14" stroke-linecap="round"/>
+  <path d="M172 108C184 130 177 160 154 173C135 184 111 180 97 165" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round"/>
+
+  <!-- Left star node (Gemini / Orchestrator) -->
+  <path d="M98 112L104 126L118 132L104 138L98 152L92 138L78 132L92 126Z" fill="#FFFFFF"/>
+
+  <!-- Right terminal chevron node (Codex / Specialist) -->
+  <path d="M148 114L166 128L148 142" stroke="#CCFBF1" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="168" y1="144" x2="182" y2="144" stroke="#CCFBF1" stroke-width="9" stroke-linecap="round"/>
+</svg>
