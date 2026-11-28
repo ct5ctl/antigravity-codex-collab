@@ -72,8 +72,7 @@ const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const WINDOW_LENGTH_MS = { "5h": FIVE_HOURS_MS, "7d": SEVEN_DAYS_MS };
 const CODEX_WSL_CACHE_TTL_MS = 15_000;
-
-let wslCodexCache = { fetchedAt: 0, snapshot: null };
+let wslCodexCache = null;
 
 export function defaultDataDir() {
   if (process.env.PLUGIN_DATA) return process.env.PLUGIN_DATA;
@@ -521,6 +520,21 @@ function collectJsonlFilesRecent(rootDir, maxAgeMs, maxFiles = 120, nowMs = Date
   return results.slice(0, maxFiles);
 }
 
+function parseCodexWindow(win, defaultMinutes) {
+  if (!win || typeof win !== "object" || Array.isArray(win)) return null;
+  const rawUsedPercent = Number.isFinite(win.used_percent) ? win.used_percent : null;
+  const usedPercent = Number(win.used_percent ?? 0);
+  const resetsAt = Number(win.resets_at) * 1000;
+  return {
+    rawUsedPercent,
+    isFullQuota: rawUsedPercent === 0,
+    usedPercent,
+    remainingPercent: Math.max(0, Math.min(100, 100 - usedPercent)),
+    windowMinutes: Number(win.window_minutes ?? defaultMinutes),
+    resetsAt: resetsAt && Math.abs(resetsAt) <= 8.64e15 ? resetsAt : null,
+  };
+}
+
 export function parseCodexRateLimitFromText(text, sourceLabel = "local") {
   const lines = text.split(/\r?\n/);
   let best = null;
@@ -530,7 +544,9 @@ export function parseCodexRateLimitFromText(text, sourceLabel = "local") {
     try {
       const obj = JSON.parse(line);
       const rl = obj?.payload?.rate_limits || obj?.rate_limits;
-      if (!rl || (!rl.primary && !rl.secondary)) continue;
+      const primary = parseCodexWindow(rl?.primary, 300);
+      const secondary = parseCodexWindow(rl?.secondary, 10080);
+      if (!primary && !secondary) continue;
       const tsMs = obj.timestamp ? Date.parse(obj.timestamp) : NaN;
       const observedAtMs = Number.isFinite(tsMs) ? tsMs : 0;
       const snap = {
@@ -538,22 +554,8 @@ export function parseCodexRateLimitFromText(text, sourceLabel = "local") {
         observedAt: observedAtMs > 0 ? new Date(observedAtMs).toISOString() : new Date().toISOString(),
         observedAtMs,
         planType: rl.plan_type || "unknown",
-        primary: rl.primary
-          ? {
-              usedPercent: Number(rl.primary.used_percent ?? 0),
-              remainingPercent: Math.max(0, Math.min(100, 100 - Number(rl.primary.used_percent ?? 0))),
-              windowMinutes: Number(rl.primary.window_minutes ?? 300),
-              resetsAt: rl.primary.resets_at ? Number(rl.primary.resets_at) * 1000 : null,
-            }
-          : null,
-        secondary: rl.secondary
-          ? {
-              usedPercent: Number(rl.secondary.used_percent ?? 0),
-              remainingPercent: Math.max(0, Math.min(100, 100 - Number(rl.secondary.used_percent ?? 0))),
-              windowMinutes: Number(rl.secondary.window_minutes ?? 10080),
-              resetsAt: rl.secondary.resets_at ? Number(rl.secondary.resets_at) * 1000 : null,
-            }
-          : null,
+        primary,
+        secondary,
         credits: rl.credits || null,
       };
       if (!best || snap.observedAtMs > best.observedAtMs) {
@@ -592,53 +594,136 @@ function readLatestCodexFromDir(sessionsDir, sourceLabel, nowMs = Date.now()) {
   return best;
 }
 
-function readLatestCodexFromWsl(nowMs = Date.now()) {
-  if (process.platform !== "win32") return null;
-  if (nowMs - wslCodexCache.fetchedAt < CODEX_WSL_CACHE_TTL_MS) {
-    return wslCodexCache.snapshot;
+function readLatestCodexFromWsl({ nowMs, localSnap, hostHistoryPaths, includeHistory }) {
+  const distro = process.env.CODEX_WSL_DISTRO || "";
+  const cached = wslCodexCache;
+  if (cached?.distro === distro && (!includeHistory || cached.includeHistory) &&
+      nowMs >= cached.fetchedAt && nowMs - cached.fetchedAt < CODEX_WSL_CACHE_TTL_MS) {
+    // Reuse the quota sample and read current history through its mapped Windows path.
+    const alreadyCounted = cached.sharedHistoryPaths?.some((file) => hostHistoryPaths.includes(file));
+    return { snapshot: cached.snapshot, historyPath: includeHistory && !alreadyCounted ? cached.historyPath : null };
   }
 
-  const distro = process.env.CODEX_WSL_DISTRO || "";
   const wslArgs = distro ? ["-d", distro] : [];
-  const pyOneLiner = [
-    "import datetime, json, os, pathlib",
-    "root = pathlib.Path(os.environ.get('CODEX_HOME') or (pathlib.Path.home() / '.codex')) / 'sessions'",
-    "files = sorted(root.rglob('*.jsonl'), key=lambda p: p.stat().st_mtime, reverse=True)[:15] if root.exists() else []",
-    "best = None; best_ts = -1.0",
-    "for p in files:",
-    "  if best_ts > 0 and p.stat().st_mtime < best_ts - 5.0: break",
-    "  try: lines = p.read_text(encoding='utf-8', errors='replace').splitlines()",
-    "  except Exception: continue",
-    "  for ln in reversed(lines):",
-    "    if 'rate_limits' in ln:",
-    "      try:",
-    "        d = json.loads(ln)",
-    "        rl = (d.get('payload') or {}).get('rate_limits') or d.get('rate_limits')",
-    "        if rl and (rl.get('primary') or rl.get('secondary')):",
-    "          ts_s = d.get('timestamp') or ''",
-    "          ts_v = datetime.datetime.fromisoformat(ts_s.replace('Z', '+00:00')).timestamp() if ts_s else 0.0",
-    "          if ts_v > best_ts: best_ts = ts_v; best = {'timestamp': ts_s, 'rate_limits': rl}",
-    "          break",
-    "      except Exception: pass",
-    "print(json.dumps(best) if best else '')",
-  ].join("\n");
+  const pyOneLiner = String.raw`
+import base64, datetime, json, math, os, pathlib, subprocess, sys
+from collections import Counter
+options = json.loads(base64.b64decode(sys.argv[1]))
+distro = os.environ.get('WSL_DISTRO_NAME') or options['distro']
+epoch = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+def timestamp_ms(value):
+  stamp = datetime.datetime.fromisoformat(value.replace('Z', '+00:00'))
+  if stamp.tzinfo is None: stamp = stamp.astimezone()
+  return (stamp - epoch) // datetime.timedelta(milliseconds=1)
+
+root = pathlib.Path(os.environ.get('CODEX_HOME') or (pathlib.Path.home() / '.codex')) / 'sessions'
+files = sorted(root.rglob('*.jsonl'), key=lambda p: p.stat().st_mtime, reverse=True)[:15] if root.exists() else []
+best = None; best_ts = 0
+for p in files:
+  if best_ts > 0 and p.stat().st_mtime < best_ts / 1000 - 5.0: break
+  try: lines = p.read_text(encoding='utf-8', errors='replace').splitlines()
+  except Exception: continue
+  for ln in reversed(lines):
+    if 'rate_limits' in ln:
+      try:
+        d = json.loads(ln)
+        rl = (d.get('payload') or {}).get('rate_limits') or d.get('rate_limits')
+        if rl and any(isinstance(rl.get(key), dict) for key in ('primary', 'secondary')):
+          ts_s = d.get('timestamp') or ''
+          ts_v = timestamp_ms(ts_s) if ts_s else 0
+          if best is None or ts_v > best_ts: best_ts = ts_v; best = {'timestamp': ts_s, 'rate_limits': rl}
+          break
+      except Exception: pass
+
+def resolve_host_path(value):
+  value = value.replace(chr(92), '/')
+  parts = value.split('/', 4)
+  if value.lower().startswith(('//wsl.localhost/', '//wsl$/')):
+    if len(parts) == 5 and parts[3].lower() == distro.lower():
+      return pathlib.Path('/' + parts[4]).resolve()
+    return None
+  try:
+    mapped = subprocess.check_output(['wslpath', '-u', value], stderr=subprocess.DEVNULL, text=True).rstrip()
+    return pathlib.Path(mapped).resolve() if mapped else None
+  except (OSError, RuntimeError, subprocess.SubprocessError):
+    return None
+
+# Use the same winning quota sample as the host, even if it is from Windows.
+def count_history(history):
+  if history is None: return []
+  local = options['local']
+  if best and (local is None or best_ts > local['observedAtMs']):
+    window = best['rate_limits'].get('secondary')
+    if not isinstance(window, dict): return []
+    try: reset = float(window.get('resets_at') or 0) * 1000
+    except (TypeError, ValueError, OverflowError): return []
+    used = window.get('used_percent')
+    full = type(used) in (int, float) and used == 0
+  else:
+    reset = (local or {}).get('reset')
+    full = (local or {}).get('full')
+  now = options['nowMs']
+  if not reset or not math.isfinite(reset) or reset <= now or full: return []
+  start = reset - options['weekMs']
+  counts = Counter()
+  try:
+    with history.open(encoding='utf-8', errors='replace') as rows:
+      for line in rows:
+        try:
+          row = json.loads(line)
+          if row.get('exit_code') == 3 or row.get('route_to') == 'gemini': continue
+          if not start <= timestamp_ms(row['timestamp']) < now: continue
+          model = row.get('model')
+          model = (model.strip() or 'default') if isinstance(model, str) else 'default'
+          tier = row.get('service_tier')
+          if tier not in ('priority', 'standard'): tier = 'unknown'
+          counts[model, tier] += 1
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError): pass
+  except (OSError, RuntimeError): pass
+  return [[model, tier, count] for (model, tier), count in counts.items()]
+
+history = None
+mapped_history = None
+shared_paths = []
+if options['includeHistory']:
+  try:
+    history = (pathlib.Path.home() / '.codex' / 'antigravity-runs' / 'history.jsonl').resolve()
+    if history.is_file():
+      shared_paths = [p for p in options['hostHistoryPaths'] if history == resolve_host_path(p)]
+  except (OSError, RuntimeError): pass
+  if history is not None:
+    try:
+      mapped_history = subprocess.check_output(['wslpath', '-w', str(history)], stderr=subprocess.DEVNULL, text=True).rstrip('\n')
+    except (OSError, subprocess.SubprocessError): pass
+    if not mapped_history and distro:
+      mapped_history = '//wsl$/' + distro + history.as_posix()
+print(json.dumps({
+  'snapshot': best, 'history': [] if shared_paths else count_history(history),
+  'historyPath': mapped_history, 'sharedHistoryPaths': shared_paths,
+}, separators=(',', ':')))
+`;
 
   try {
-    const out = execFileSync("wsl.exe", [...wslArgs, "--", "python3", "-c", pyOneLiner], {
+    const input = Buffer.from(JSON.stringify({
+      distro, nowMs, includeHistory, hostHistoryPaths, weekMs: SEVEN_DAYS_MS,
+      local: localSnap && {
+        observedAtMs: localSnap.observedAtMs,
+        reset: localSnap.secondary?.resetsAt,
+        full: localSnap.secondary?.isFullQuota,
+      },
+    })).toString("base64");
+    const out = execFileSync("wsl.exe", [...wslArgs, "--exec", "python3", "-c", pyOneLiner, input], {
       encoding: "utf8",
       timeout: 6000,
       windowsHide: true,
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
-    if (!out) {
-      wslCodexCache = { fetchedAt: nowMs, snapshot: null };
-      return null;
-    }
-    const parsed = parseCodexRateLimitFromText(out, "wsl2");
-    wslCodexCache = { fetchedAt: nowMs, snapshot: parsed };
-    return parsed;
+    const { snapshot: raw, history, historyPath, sharedHistoryPaths } = JSON.parse(out);
+    const snapshot = parseCodexRateLimitFromText(JSON.stringify(raw), "wsl2");
+    wslCodexCache = { distro, fetchedAt: nowMs, includeHistory, snapshot, historyPath, sharedHistoryPaths };
+    return { snapshot, history };
   } catch {
-    wslCodexCache = { fetchedAt: nowMs, snapshot: null };
+    wslCodexCache = { distro, fetchedAt: nowMs, includeHistory, snapshot: null, historyPath: null };
     return null;
   }
 }
@@ -657,6 +742,7 @@ export function normalizeCodexSnapshot(raw, nowMs = Date.now()) {
 
   const normalizeWindow = (win) => {
     if (!win) return null;
+    const rawUsedPercent = Number.isFinite(win.rawUsedPercent) ? win.rawUsedPercent : null;
     const resetsAt = win.resetsAt;
     const expired = Boolean(resetsAt && resetsAt <= nowMs);
     const usedPercent = expired ? 0 : Math.max(0, Math.min(100, Number(win.usedPercent) || 0));
@@ -667,6 +753,8 @@ export function normalizeCodexSnapshot(raw, nowMs = Date.now()) {
       hoursUntilReset = Math.max(0.01, Number(((resetsAt - nowMs) / 3_600_000).toFixed(2)));
     }
     return {
+      rawUsedPercent,
+      isFullQuota: rawUsedPercent === 0,
       usedPercent: Number(usedPercent.toFixed(1)),
       remainingPercent: Number(remainingPercent.toFixed(1)),
       windowMinutes: win.windowMinutes,
@@ -687,8 +775,80 @@ export function normalizeCodexSnapshot(raw, nowMs = Date.now()) {
   };
 }
 
-export function readCodexQuota({ sessionsDir = null, includeWsl = true, nowMs = Date.now() } = {}) {
-  const candidates = [];
+function distinctHistoryFiles(files) {
+  const resolved = new Map();
+  for (const file of files) {
+    let realPath = path.resolve(file);
+    try {
+      realPath = fs.realpathSync.native(realPath);
+    } catch {
+      // A history file may not have been created yet.
+    }
+    const key = process.platform === "win32"
+      ? realPath.replace(/^\\\\wsl(?:\$|\.localhost)\\[^\\]+/i, (prefix) => prefix.toLowerCase().replace("wsl.localhost", "wsl$"))
+      : realPath;
+    if (!resolved.has(key)) resolved.set(key, realPath);
+  }
+  return [...resolved.values()];
+}
+
+function summarizeWeeklyCalls(codex, historyFiles, wslHistory, nowMs) {
+  const counts = () => ({ total: 0, standard: 0, fast: 0, unknownTier: 0 });
+  const totals = { ...counts(), byModel: [] };
+  const weekly = codex.secondary;
+  if (!codex.available || !weekly?.resetsAtMs) {
+    return { available: false, reason: "no-weekly-window", ...totals };
+  }
+  if (weekly.expired || weekly.isFullQuota) {
+    return { available: true, resetReason: weekly.expired ? "expired" : "full-quota", ...totals };
+  }
+
+  const start = weekly.resetsAtMs - SEVEN_DAYS_MS;
+  const end = Math.min(nowMs, weekly.resetsAtMs);
+  const models = new Map();
+  const add = (model, serviceTier, count = 1) => {
+    const tier = serviceTier === "priority" ? "fast" : serviceTier === "standard" ? "standard" : "unknownTier";
+    if (!models.has(model)) models.set(model, { model, ...counts() });
+    const breakdown = models.get(model);
+    breakdown[tier] += count;
+    breakdown.total += count;
+    totals[tier] += count;
+    totals.total += count;
+  };
+
+  for (const file of historyFiles) {
+    let text;
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+    for (const line of text.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        const row = JSON.parse(line);
+        if (typeof row?.timestamp !== "string" || row.exit_code === 3 || row.route_to === "gemini") continue;
+        const timestamp = Date.parse(row.timestamp);
+        if (timestamp >= start && timestamp < end) {
+          const model = typeof row.model === "string" ? row.model.trim() : "";
+          add(model || "default", row.service_tier);
+        }
+      } catch {
+        // Malformed or partially written history row.
+      }
+    }
+  }
+  for (const [model, tier, count] of wslHistory) add(model, tier, count);
+  totals.byModel = [...models.values()].sort((a, b) => b.total - a.total || a.model.localeCompare(b.model));
+  return {
+    available: true, resetReason: null, cycleStartAt: new Date(start).toISOString(),
+    resetsAt: weekly.resetsAt, ...totals,
+  };
+}
+
+export function readCodexQuota({
+  sessionsDir = null, dataDir = defaultDataDir(), historyFiles, includeWsl = true, nowMs = Date.now(),
+} = {}) {
   const localDir =
     sessionsDir || path.join(process.env.CODEX_HOME || path.join(os.homedir(), ".codex"), "sessions");
   const localSnap = readLatestCodexFromDir(
@@ -696,15 +856,22 @@ export function readCodexQuota({ sessionsDir = null, includeWsl = true, nowMs = 
     process.platform === "win32" ? "windows" : "local",
     nowMs
   );
-  if (localSnap) candidates.push(localSnap);
-
+  const hostHistoryPaths = distinctHistoryFiles(historyFiles ?? [
+    path.join(dataDir, "history.jsonl"),
+    path.join(os.homedir(), ".codex", "antigravity-runs", "history.jsonl"),
+  ]);
+  let wsl;
   if (includeWsl && process.platform === "win32" && !sessionsDir) {
-    const wslSnap = readLatestCodexFromWsl(nowMs);
-    if (wslSnap) candidates.push(wslSnap);
+    wsl = readLatestCodexFromWsl({
+      nowMs, localSnap, hostHistoryPaths, includeHistory: historyFiles == null,
+    });
   }
 
-  candidates.sort((a, b) => (b.observedAtMs || 0) - (a.observedAtMs || 0));
-  return normalizeCodexSnapshot(candidates[0] || null, nowMs);
+  const wslSnap = wsl?.snapshot;
+  const latest = wslSnap && (!localSnap || wslSnap.observedAtMs > localSnap.observedAtMs) ? wslSnap : localSnap;
+  const codex = normalizeCodexSnapshot(latest, nowMs);
+  const paths = wsl?.historyPath ? distinctHistoryFiles([...hostHistoryPaths, wsl.historyPath]) : hostHistoryPaths;
+  return { ...codex, weeklyCalls: summarizeWeeklyCalls(codex, paths, wsl?.history ?? [], nowMs) };
 }
 
 export function getAntigravityBrainRoots(explicitRoots = null) {
@@ -1206,19 +1373,19 @@ export function computeRoutingRecommendation(mode, codex, antigravity) {
 export function getDashboardSnapshot({
   dataDir = defaultDataDir(),
   codexSessionsDir = null,
+  historyFiles,
   brainRoots = null,
   includeWsl = true,
   nowMs = Date.now(),
 } = {}) {
   const state = loadState(dataDir);
-  const codex = readCodexQuota({ sessionsDir: codexSessionsDir, includeWsl, nowMs });
+  const codex = readCodexQuota({ sessionsDir: codexSessionsDir, dataDir, historyFiles, includeWsl, nowMs });
   const antigravity = readAntigravityUsage({ brainRoots, state, nowMs });
   const recommendation = computeRoutingRecommendation(state.mode, codex, antigravity);
 
   return {
     generatedAt: new Date(nowMs).toISOString(),
     mode: state.mode,
-    availableModes: VALID_MODES,
     quickPhrases: getQuickPhrases(state),
     codex,
     antigravity,
@@ -1311,33 +1478,18 @@ export function formatSnapshotSummaryText(snap) {
   const ag = snap.antigravity;
   const rec = snap.recommendation;
 
-  const cx5Reset = cx.primary?.expired
-    ? "fresh window"
-    : cx.primary?.hoursUntilReset != null
-      ? `resets in ${cx.primary.hoursUntilReset}h`
-      : "reset unknown";
-  const cx7Reset = cx.secondary?.expired
-    ? "fresh window"
-    : cx.secondary?.hoursUntilReset != null
-      ? `resets in ${cx.secondary.hoursUntilReset}h`
-      : "reset unknown";
-
-  const cxPart = cx.available
-    ? `Codex (${cx.planType}, src=${cx.source}): 5h ${cx.primary?.remainingPercent ?? "?"}% left (${cx5Reset}) | 7d ${cx.secondary?.remainingPercent ?? "?"}% left (${cx7Reset})`
-    : "Codex: no recent local session rate_limits snapshot yet";
-
-  const cgCalls7d = ag.pools?.claude_gpt?.window7d?.calls || 0;
-  const cgNote = cgCalls7d > 0 ? ` [Claude/GPT shared pool tracked separately: ${cgCalls7d} calls/7d]` : "";
-  const formatAgWindow = (win) => win.anchored
-    ? `${win.remainingPercent}% left (resets in ${win.hoursUntilNextRelease}h)`
-    : `~${win.remainingPercent}% left (${win.calls} calls)`;
-  const agPart = `Antigravity Gemini pool (${ag.planLabel}, ${ag.calibrationSource}): 5h ${formatAgWindow(ag.window5h)} | 7d ${formatAgWindow(ag.window7d)}${cgNote}`;
+  const hours = (value) => Number.isFinite(value) ? `${value}h` : "?";
+  const codexWindow = (win) => win
+    ? `${win.remainingPercent}% reset ${win.expired ? "elapsed" : hours(win.hoursUntilReset)}`
+    : "?% reset ?";
+  const agWindow = (win) =>
+    `${win.anchored ? "" : "~"}${win.remainingPercent}% ${win.anchored ? "reset" : "release"} ${hours(win.hoursUntilNextRelease)}`;
+  const calls = cx.weeklyCalls?.available ? ` · ${cx.weeklyCalls.total} calls` : "";
 
   return [
-    `Mode: ${snap.mode} | Effective strategy: ${rec.effectiveStrategy} (thinDispatch=${rec.thinDispatch})`,
-    cxPart,
-    agPart,
-    `Recommendation: ${rec.reason}`,
-    `Suggested Codex tier: ${rec.suggestedCodexTier}`,
+    `Mode ${snap.mode} · ${rec.effectiveStrategy} · thinDispatch=${rec.thinDispatch}`,
+    `Codex left · 5h ${codexWindow(cx.primary)} · 7d ${codexWindow(cx.secondary)}${calls}`,
+    `Antigravity left · 5h ${agWindow(ag.window5h)} · 7d ${agWindow(ag.window7d)}`,
+    `Codex tier · ${rec.suggestedCodexTier}`,
   ].join("\n");
 }

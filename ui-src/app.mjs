@@ -118,6 +118,7 @@ function renderQuotas(cx, ag) {
   } else {
     el("codex-body").innerHTML = '<p class="empty-note">调用 Codex 后读取 5h 与 7d 额度。</p>';
   }
+  renderWeeklyCalls(cx.weeklyCalls);
 
   const calibration = {
     "usage-synced": "官方已对齐",
@@ -141,6 +142,32 @@ function renderQuotas(cx, ag) {
     ${sharedCalls ? `<p>Claude/GPT 共享池单独统计，近 7 天 ${escapeHtml(sharedCalls)} 次调用。</p>` : ""}
     <p>近 7 天扫描 ${escapeHtml(ag.scannedConversations || 0)} 个本地会话日志（transcript.jsonl），按 Stop Hook 限流记录校准。</p>
   `;
+}
+
+function renderWeeklyCalls(weekly) {
+  el("codex-weekly-summary").textContent = weekly?.available
+    ? `模型明细（本周期 ${weekly.total} 次）`
+    : "模型明细（等待周窗口采样）";
+  const breakdown = el("codex-weekly-breakdown");
+  if (!weekly?.available) {
+    breakdown.innerHTML = "<p>调用 Codex 后读取周窗口。</p>";
+    return;
+  }
+  if (weekly.total === 0) {
+    breakdown.innerHTML = weekly.resetReason
+      ? "<p>周额度已刷新，本周期调用次数已归零</p>"
+      : "<p>本周期暂无派单记录。</p>";
+    return;
+  }
+  breakdown.innerHTML = weekly.byModel.map(({ model, total, standard, fast, unknownTier }) => {
+    const tiers = [
+      standard > 0 && `标准 ${standard}`,
+      fast > 0 && `极速 ${fast}`,
+      unknownTier > 0 && `档位未知 ${unknownTier}`,
+    ].filter(Boolean).join(" / ");
+    const label = model === "default" ? "默认模型" : model;
+    return `<p>${escapeHtml(label)} · ${escapeHtml(total)} 次（${escapeHtml(tiers)}）</p>`;
+  }).join("");
 }
 
 function renderCodexWindow(title, window) {

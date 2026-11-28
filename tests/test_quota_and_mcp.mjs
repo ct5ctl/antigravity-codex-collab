@@ -13,6 +13,7 @@ import {
   computeRoutingRecommendation,
   computeWeightedTokens,
   DEFAULT_QUICK_PHRASES,
+  formatSnapshotSummaryText,
   getDashboardSnapshot,
   loadModeState,
   loadState,
@@ -38,6 +39,116 @@ const REPO_ROOT = path.resolve(__dirname, "..");
 function mkTmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "codex-collab-test-"));
 }
+
+const WEEK_MS = 7 * 24 * 3600_000;
+
+function codexQuotaFixture(t) {
+  const dataDir = mkTmpDir();
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const sessionsDir = path.join(dataDir, "sessions");
+  const nowMs = Date.now();
+  const resetsAtMs = (Math.floor(nowMs / 1000) + 3600) * 1000;
+  fs.mkdirSync(sessionsDir);
+  const writeQuota = (secondary) => fs.writeFileSync(path.join(sessionsDir, "session.jsonl"),
+    JSON.stringify({ timestamp: new Date(nowMs).toISOString(), rate_limits: {
+      primary: { used_percent: 0, resets_at: resetsAtMs / 1000 }, secondary,
+    } }));
+  const historyFile = path.join(dataDir, "history.jsonl");
+  const opts = { dataDir, sessionsDir, includeWsl: false, nowMs };
+  return { opts, historyFile, writeQuota, resetsAtMs };
+}
+
+test("weekly Codex history counts dispatched runs by model and tier within the active cycle", (t) => {
+  const { opts, historyFile, writeQuota, resetsAtMs } = codexQuotaFixture(t);
+  const cycleStartMs = resetsAtMs - WEEK_MS;
+  writeQuota({ used_percent: 25, resets_at: resetsAtMs / 1000 });
+  const row = (fields, ms = cycleStartMs + 1) => JSON.stringify({
+    timestamp: new Date(ms).toISOString(), exit_code: 0, ...fields,
+  });
+  fs.writeFileSync(historyFile, [
+    row({ mode: "ask", model: "gpt-6.2-sol", service_tier: "standard" }, cycleStartMs),
+    row({ mode: "edit", model: "gpt-6.2-sol", service_tier: "priority", exit_code: 1 }),
+    row({ mode: "resume", model: "default", service_tier: "standard" }),
+    row({ mode: "ask", model: " ", service_tier: "other" }),
+    row({ exit_code: 3, model: "blocked" }),
+    row({ route_to: "gemini", model: "blocked" }),
+    row({ model: "out-of-cycle" }, cycleStartMs - 1),
+    row({ model: "at-now" }, opts.nowMs),
+    row({ model: "at-reset" }, resetsAtMs),
+    row({ timestamp: "invalid" }),
+    "{malformed", "null",
+  ].join("\n"));
+  const otherHistory = path.join(opts.dataDir, "worker-history.jsonl");
+  fs.writeFileSync(otherHistory, [
+    row({ mode: "review", model: "gpt-6.2-sol", service_tier: "priority", exit_code: 4, interrupted_by_safety: true }),
+    row({ mode: "review", service_tier: "priority" }),
+    row({ mode: "ask", model: "z", service_tier: "standard" }),
+    row({ mode: "ask", model: "a" }, opts.nowMs - 1),
+  ].join("\n"));
+  const { codex } = getDashboardSnapshot({
+    ...opts, codexSessionsDir: opts.sessionsDir, brainRoots: [opts.dataDir],
+    historyFiles: [historyFile, path.join(opts.sessionsDir, "../history.jsonl"), otherHistory],
+  });
+  assert.deepEqual(codex.weeklyCalls, {
+    available: true, resetReason: null,
+    cycleStartAt: new Date(cycleStartMs).toISOString(), resetsAt: new Date(resetsAtMs).toISOString(),
+    total: 8, standard: 3, fast: 3, unknownTier: 2,
+    byModel: [
+      { model: "default", total: 3, standard: 1, fast: 1, unknownTier: 1 },
+      { model: "gpt-6.2-sol", total: 3, standard: 1, fast: 2, unknownTier: 0 },
+      { model: "a", total: 1, standard: 0, fast: 0, unknownTier: 1 },
+      { model: "z", total: 1, standard: 1, fast: 0, unknownTier: 0 },
+    ],
+  });
+});
+
+test("weekly Codex history resets only for exact zero usage or an expired window", (t) => {
+  const { opts, historyFile, writeQuota, resetsAtMs } = codexQuotaFixture(t);
+  opts.historyFiles = [historyFile];
+  fs.writeFileSync(historyFile, JSON.stringify({ timestamp: new Date(opts.nowMs - 1).toISOString() }));
+  const empty = { total: 0, standard: 0, fast: 0, unknownTier: 0, byModel: [] };
+  assert.deepEqual(readCodexQuota(opts).weeklyCalls, { available: false, reason: "no-weekly-window", ...empty });
+  writeQuota({ used_percent: 0 });
+  assert.deepEqual(readCodexQuota(opts).weeklyCalls, { available: false, reason: "no-weekly-window", ...empty });
+  for (const [used, reset, reason] of [[0, resetsAtMs, "full-quota"], [40, opts.nowMs, "expired"]]) {
+    writeQuota({ used_percent: used, resets_at: reset / 1000 });
+    const codex = readCodexQuota(opts);
+    assert.equal(codex.secondary.rawUsedPercent, used);
+    assert.equal(codex.secondary.isFullQuota, used === 0);
+    assert.deepEqual(codex.weeklyCalls, { available: true, resetReason: reason, ...empty });
+  }
+  for (const used of [0.01, undefined, null, "0"]) {
+    writeQuota({ used_percent: used, resets_at: resetsAtMs / 1000 });
+    const codex = readCodexQuota(opts);
+    assert.equal(codex.primary.rawUsedPercent, 0);
+    assert.equal(codex.primary.isFullQuota, true);
+    assert.equal(codex.secondary.rawUsedPercent, used === 0.01 ? 0.01 : null);
+    assert.equal(codex.secondary.isFullQuota, false);
+    assert.equal(codex.secondary.remainingPercent, 100);
+    assert.equal(codex.weeklyCalls.resetReason, null);
+    assert.equal(codex.weeklyCalls.total, 1);
+  }
+});
+
+test("always-loaded collaboration rules stay within 9000 characters", () => {
+  const rules = fs.readFileSync(path.join(REPO_ROOT, "rules", "AGENTS.md"), "utf8").replaceAll("\r\n", "\n");
+  assert.ok([...rules].length <= 9000, `rules/AGENTS.md is ${[...rules].length} characters`);
+});
+
+test("MCP status summarizes strategy, both quota windows, weekly calls, and Codex tier compactly", (t) => {
+  const { opts, writeQuota, resetsAtMs } = codexQuotaFixture(t);
+  writeQuota({ used_percent: 25, resets_at: resetsAtMs / 1000 });
+  setMode("codex-first", opts.dataDir);
+  const snap = getDashboardSnapshot({
+    ...opts, codexSessionsDir: opts.sessionsDir, brainRoots: [opts.dataDir], historyFiles: [],
+  });
+  const summary = formatSnapshotSummaryText(snap);
+  assert.ok(summary.length <= 300, `Summary is ${summary.length} characters`);
+  assert.match(summary, /codex-first-thin-dispatch.*thinDispatch=true/);
+  assert.match(summary, /Codex.*5h 100%.*resets? 1h.*7d 75%.*resets? 1h.*0 calls/);
+  assert.match(summary, /Antigravity.*5h ~100%.*7d ~100%/);
+  assert.match(summary, /gpt-6\.2-sol.*gpt-6\.2-astra/);
+});
 
 test("parseCodexRateLimitFromText and normalizeCodexSnapshot handle active, near-reset, and expired windows", () => {
   const nowMs = Date.UTC(2026, 10, 28, 10, 0, 0);
@@ -72,6 +183,12 @@ test("parseCodexRateLimitFromText and normalizeCodexSnapshot handle active, near
   assert.equal(norm.secondary.usedPercent, 0);
   assert.equal(norm.secondary.remainingPercent, 100);
   assert.equal(norm.secondary.hoursUntilReset, null);
+
+  const malformed = parseCodexRateLimitFromText(JSON.stringify({
+    rate_limits: { primary: { used_percent: 10 }, secondary: true },
+  }));
+  assert.equal(malformed.primary.rawUsedPercent, 10);
+  assert.equal(malformed.secondary, null);
 });
 
 test("readAntigravityUsage separates Gemini pool from shared Claude/GPT pool", () => {
@@ -1080,4 +1197,33 @@ test("UI quota rows format unknown and elapsed reset windows without overstating
   const anchored = renderGeminiWindow("5h", { anchored: true, usedPercent: 20, remainingPercent: 80 });
   assert.match(anchored, /即将刷新/);
   assert.doesNotMatch(anchored, /即将刷新后刷新/);
+});
+
+test("Codex side pane shows weekly model tiers and a distinct reset note in a collapsed disclosure", () => {
+  const src = fs.readFileSync(path.join(REPO_ROOT, "ui-src", "app.mjs"), "utf8");
+  const template = fs.readFileSync(path.join(REPO_ROOT, "ui-src", "template.html"), "utf8");
+  const summary = {};
+  const breakdown = {};
+  const renderWeeklyCalls = vm.runInNewContext(
+    src.slice(src.indexOf("const MODES"), src.indexOf("// Register handlers")) + "\nrenderWeeklyCalls;",
+    { App: class {}, document: { getElementById: (id) => ({
+      "codex-weekly-summary": summary, "codex-weekly-breakdown": breakdown,
+    })[id] } },
+  );
+  const card = template.match(/<section[^>]+aria-labelledby="codex-title"[\s\S]+?<\/section>/)[0];
+  const disclosure = card.match(/<details[^>]+class="disclosure"[^>]*>/)[0];
+  assert.doesNotMatch(disclosure, /\bopen\b/);
+  renderWeeklyCalls();
+  assert.equal(summary.textContent, "模型明细（等待周窗口采样）");
+  renderWeeklyCalls({ available: true, total: 13, byModel: [
+    { model: "gpt-6.2-sol", total: 12, standard: 9, fast: 3, unknownTier: 0 },
+    { model: "default", total: 1, standard: 0, fast: 0, unknownTier: 1 },
+  ] });
+  assert.equal(summary.textContent, "模型明细（本周期 13 次）");
+  assert.match(breakdown.innerHTML, /gpt-6\.2-sol · 12 次（标准 9 \/ 极速 3）/);
+  assert.match(breakdown.innerHTML, /默认模型 · 1 次（档位未知 1）/);
+  for (const resetReason of ["expired", "full-quota"]) {
+    renderWeeklyCalls({ available: true, total: 0, resetReason, byModel: [] });
+    assert.match(breakdown.innerHTML, /周额度已刷新，本周期调用次数已归零/);
+  }
 });

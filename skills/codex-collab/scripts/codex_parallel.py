@@ -99,6 +99,7 @@ def parse_worker_result(task: dict, process: subprocess.CompletedProcess) -> dic
     stdout, stderr = process.stdout or "", process.stderr or ""
     fields = {}
     response = stdout
+    codex_stderr = ""
     if stdout.startswith("=== CODEX RESULT ===\n"):
         header, _, response = stdout.partition("\n--- RESPONSE ---\n")
         for line in header.splitlines()[1:]:
@@ -106,7 +107,7 @@ def parse_worker_result(task: dict, process: subprocess.CompletedProcess) -> dic
             if separator:
                 fields[key] = value
         if process.returncode and "\n--- STDERR ---\n" in response:
-            response = response.rpartition("\n--- STDERR ---\n")[0]
+            response, _, codex_stderr = response.rpartition("\n--- STDERR ---\n")
     try:
         usage = json.loads(fields.get("usage", "{}"))
     except ValueError:
@@ -119,12 +120,20 @@ def parse_worker_result(task: dict, process: subprocess.CompletedProcess) -> dic
     code = process.returncode or reported_code
     thread_id = fields.get("thread_id", "")
     return {
+        **fields,
         "id": task["id"], "mode": task["mode"], "exit_code": code if code >= 0 else 128 - code,
         "thread_id": "" if thread_id == "N/A" else thread_id,
         "effective_workdir": fields.get("effective_workdir", ""),
-        "refused": fields.get("refused") == "true", "route_to": fields.get("route_to", ""),
+        "service_tier": fields.get("service_tier", ""),
+        "refused": fields.get("refused") == "true",
+        "interrupted_by_safety": fields.get("interrupted_by_safety") == "true",
+        "server_error": fields.get("server_error", ""),
+        "partial_changes": fields.get("partial_changes", ""),
+        "route_to": fields.get("route_to", ""),
+        "blocked_reason": fields.get("blocked_reason", ""),
+        "preflight_warning": fields.get("preflight_warning", ""),
         "usage": usage if isinstance(usage, dict) else {}, "response": response.rstrip("\n"),
-        "stdout": stdout, "stderr": stderr,
+        "stdout": stdout, "stderr": stderr, "codex_stderr": codex_stderr,
     }
 
 
@@ -177,6 +186,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", default="", help="Default config override for tasks that omit it")
     parser.add_argument("--fast", action="store_true", help="Default to priority service tier for all tasks")
     parser.add_argument("--json", action="store_true", help="Print the aggregate report as JSON")
+    parser.add_argument("--include-raw", action="store_true", help="Include raw worker stdout in JSON receipts")
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
@@ -199,6 +209,12 @@ def main(argv: list[str] | None = None) -> int:
         "refused": codes.count(4), "failed": len(failures), "max_workers": max_workers, "tasks": results,
     }
     if args.json:
+        for result in results:
+            codex_stderr = result.pop("codex_stderr")
+            if codex_stderr:
+                result["stderr"] = "\n".join(filter(None, (result["stderr"].rstrip("\n"), codex_stderr)))
+            if not args.include_raw:
+                result.pop("stdout")
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
         print("=== CODEX PARALLEL RESULT ===")

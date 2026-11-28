@@ -72,7 +72,7 @@ export function getToolDefinitions() {
       name: "open_dashboard",
       title: "Codex Collab Control Panel",
       description:
-        "Open the Codex Collaboration control panel showing the 3-mode switcher (balanced / codex-first / quota-auto), live OpenAI Codex 5h/7d quotas, and auto-tracked Antigravity usage.",
+        "Open the Codex Collab side pane to switch modes or view quotas and weekly Codex calls.",
       inputSchema: {
         type: "object",
         properties: {},
@@ -92,7 +92,7 @@ export function getToolDefinitions() {
       name: "get_collab_status",
       title: "Get Collaboration Mode & Quota Status",
       description:
-        "Read the active collaboration mode (balanced / codex-first / quota-auto), live Codex 5h/7d remaining quotas & reset countdowns, auto-tracked Antigravity Gemini-pool usage, and dynamic routing recommendation.",
+        "Check mode, both 5h/7d quotas and resets, weekly Codex calls, and routing before non-trivial tasks.",
       inputSchema: {
         type: "object",
         properties: {},
@@ -103,7 +103,7 @@ export function getToolDefinitions() {
       name: "set_collab_mode",
       title: "Set Collaboration Mode",
       description:
-        "Switch and persist the active collaboration mode: 'balanced' (default quality-first), 'codex-first' (thin-dispatch to save Antigravity quota), or 'quota-auto' (dynamic burn-rate balancing).",
+        "Save the requested mode: balanced (task fit), codex-first (Thin Dispatch), or quota-auto (quota-based routing).",
       inputSchema: {
         type: "object",
         properties: {
@@ -168,6 +168,7 @@ export function createRequestHandler(options = {}) {
   const snapshotOpts = () => ({
     dataDir,
     codexSessionsDir: options.codexSessionsDir || null,
+    historyFiles: options.historyFiles,
     brainRoots: options.brainRoots || null,
     includeWsl: options.includeWsl !== false,
   });

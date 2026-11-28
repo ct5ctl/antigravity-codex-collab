@@ -191,13 +191,65 @@ class TestParallel(unittest.TestCase):
                     self.assertEqual(first["response"], "worker response")
                     self.assertEqual(second["route_to"], "gemini")
                     self.assertTrue(third["refused"])
-                    self.assertIn("learned_blocked_paths", third["stdout"])
+                    self.assertIn("learned_blocked_paths", third)
                 else:
                     self.assertTrue(out.startswith("=== CODEX PARALLEL RESULT ===\n"))
                     self.assertIn("total: 3 | succeeded: 1 | blocked: 1 | refused: 1 | failed: 0 | max_workers: 3", out)
                     self.assertLess(out.index("--- TASK: arch-review"), out.index("--- TASK: task-2"))
                     self.assertLess(out.index("--- TASK: task-2"), out.index("--- TASK: regression-review"))
                     self.assertEqual(out.count("worker response"), 3)
+
+    @mock.patch("subprocess.run")
+    def test_json_receipts_keep_safety_and_routing_markers_with_optional_raw_stdout(self, run):
+        interrupted = (
+            "=== CODEX RESULT ===\nthread_id: interrupted-thread\neffective_workdir: /project/module\n"
+            "service_tier: priority\nexit_code: 4\nrefused: true\ninterrupted_by_safety: true\n"
+            "server_error: policy interruption\npartial_changes: module/file.py\n"
+            'usage: {"input_tokens": 7}\n--- RESPONSE ---\nworker response\n'
+            "--- STDERR ---\nCLI diagnostics\n"
+        )
+        blocked = (
+            "=== CODEX RESULT ===\nservice_tier: standard\nexit_code: 3\nroute_to: gemini\n"
+            "blocked_reason: prompt_preflight\npreflight_warning: scope warning\n"
+            "--- RESPONSE ---\nlocal handoff\n"
+        )
+        tasks = [{"mode": "ask", "prompt": "check"}] * 2
+        for include_raw in (False, True):
+            with self.subTest(include_raw=include_raw):
+                run.side_effect = [
+                    subprocess.CompletedProcess([], 4, interrupted, "bridge diagnostics\n"),
+                    subprocess.CompletedProcess([], 3, blocked, ""),
+                ]
+                args = ["--json", "--max-workers", "1"]
+                if include_raw:
+                    args.append("--include-raw")
+                code, out, err = self.invoke(tasks, *args)
+                self.assertEqual((code, err), (4, ""))
+                first, second = json.loads(out)["tasks"]
+                self.assertEqual(first["response"], "worker response")
+                self.assertEqual(first["exit_code"], 4)
+                self.assertEqual(first["thread_id"], "interrupted-thread")
+                self.assertEqual(first["effective_workdir"], "/project/module")
+                self.assertEqual(first["service_tier"], "priority")
+                self.assertIs(first["refused"], True)
+                self.assertIs(first["interrupted_by_safety"], True)
+                self.assertEqual(first["server_error"], "policy interruption")
+                self.assertEqual(first["partial_changes"], "module/file.py")
+                self.assertEqual(first["usage"], {"input_tokens": 7})
+                self.assertIn("bridge diagnostics", first["stderr"])
+                self.assertIn("CLI diagnostics", first["stderr"])
+                self.assertEqual(second["response"], "local handoff")
+                self.assertEqual(second["exit_code"], 3)
+                self.assertEqual(second["service_tier"], "standard")
+                self.assertEqual(second["route_to"], "gemini")
+                self.assertEqual(second["blocked_reason"], "prompt_preflight")
+                self.assertEqual(second["preflight_warning"], "scope warning")
+                if include_raw:
+                    self.assertEqual(first["stdout"], interrupted)
+                    self.assertEqual(second["stdout"], blocked)
+                else:
+                    self.assertNotIn("stdout", first)
+                    self.assertNotIn("stdout", second)
 
     def test_system_errors_win_in_manifest_order_and_keep_all_output(self):
         tasks = [

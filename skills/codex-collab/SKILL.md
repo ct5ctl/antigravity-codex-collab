@@ -243,9 +243,11 @@ The manifest may also be a bare task array. Add `--data-dir` and `--config`
 to set worker defaults. Use `-Fast` / `--fast` to request priority for the
 batch. A task's boolean `"fast"` overrides the batch default.
 `--max-workers` overrides the manifest setting, with
-a CLI range of 1–4 and a default of up to three workers. Omit `--json` for
-the text report. Both formats follow
-manifest order and include every result. The aggregate exit code is the first
+a CLI range of 1–4 and a collaboration limit of three. JSON receipts include
+the response, safety and routing markers, and stderr. Add `--include-raw`
+(`-IncludeRaw` in PowerShell) to include raw worker stdout for diagnostics.
+Omit `--json` for the text report. Both formats follow manifest order and
+include every result. The aggregate exit code is the first
 usage or system error in manifest order, otherwise `4` for any refusal, `3` for
 any pre-block, or `0` for all successes.
 

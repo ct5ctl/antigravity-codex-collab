@@ -84,7 +84,7 @@
     }
     .card-head { flex-wrap: wrap; gap: 4px 8px; }
     .card-title { font-size: 13px; font-weight: 700; }
-    .card-meta, .details, .bar-sub, .mode-desc, .rec-tier, .phrase-hint { color: var(--fg-muted); font-size: 11px; }
+    .card-meta, .details, .disclosure, .bar-sub, .mode-desc, .rec-tier, .phrase-hint { color: var(--fg-muted); font-size: 11px; }
     .modes-grid {
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -194,8 +194,8 @@
     .bar-ok { background: var(--bar-ok); }
     .bar-warn { background: var(--bar-warn); }
     .bar-danger { background: var(--bar-danger); }
-    .details { border-top: 1px solid var(--border); padding-top: 4px; }
-    .details summary { width: fit-content; min-height: 22px; font-weight: 600; }
+    .details, .disclosure { border-top: 1px solid var(--border); padding-top: 4px; }
+    .details summary, .disclosure summary { width: fit-content; min-height: 22px; font-weight: 600; }
     .details-body { padding-top: 3px; }
     .chip { padding: 2px 5px; border-radius: 5px; background: var(--muted); overflow-wrap: anywhere; }
     .empty-note { color: var(--fg-muted); font-size: 12px; }
@@ -313,6 +313,10 @@
         <span id="codex-meta" class="card-meta"></span>
       </div>
       <div id="codex-body" class="quota-rows"><p class="empty-note">读取中…</p></div>
+      <details class="disclosure">
+        <summary id="codex-weekly-summary">模型明细（等待周窗口采样）</summary>
+        <div id="codex-weekly-breakdown" class="details-body"></div>
+      </details>
       <details id="codex-details" class="details" hidden>
         <summary>查看采样来源</summary>
         <p id="codex-source" class="details-body"></p>
