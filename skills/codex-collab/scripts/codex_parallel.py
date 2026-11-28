@@ -70,8 +70,9 @@ def validate_tasks(manifest: object, args: argparse.Namespace) -> tuple[list[dic
             not isinstance(scope, str) or not scope or "\x00" in scope for scope in scopes
         ):
             raise ValueError(f"{label}.scope_paths must be a list of non-empty path strings")
-        if not isinstance(task.get("uncommitted", False), bool):
-            raise ValueError(f"{label}.uncommitted must be a boolean")
+        for field in ("uncommitted", "fast"):
+            if field in task and not isinstance(task[field], bool):
+                raise ValueError(f"{label}.{field} must be a boolean")
         has_diff = task.get("uncommitted") or task.get("base") or task.get("commit")
         if not task.get("prompt", "").strip() and (mode == "ask" or not has_diff):
             raise ValueError(f"{label}.prompt is required for ask and for review without a diff target")
@@ -80,6 +81,7 @@ def validate_tasks(manifest: object, args: argparse.Namespace) -> tuple[list[dic
             **task, "id": task_id,
             "workdir": task.get("workdir") or args.workdir or default_workdir,
             "config": task.get("config") or args.config,
+            "fast": task.get("fast", args.fast),
         })
     # Resolve scopes after checking every task's mode and manifest fields.
     wsl = is_wsl()
@@ -135,6 +137,8 @@ def run_worker(task: dict, data_dir: str) -> dict:
         cmd.append(f"--data-dir={data_dir}")
     if task.get("uncommitted"):
         cmd.append("--uncommitted")
+    if task.get("fast"):
+        cmd.append("--fast")
     cmd.extend(f"--scope-paths={scope}" for scope in task.get("scope_paths", []))
 
     prompt_file = None
@@ -171,6 +175,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-workers", type=int, help="Maximum concurrent workers (1–4)")
     parser.add_argument("--data-dir", default="", help="Global plugin data directory for all workers")
     parser.add_argument("--config", default="", help="Default config override for tasks that omit it")
+    parser.add_argument("--fast", action="store_true", help="Default to priority service tier for all tasks")
     parser.add_argument("--json", action="store_true", help="Print the aggregate report as JSON")
     try:
         args = parser.parse_args(argv)

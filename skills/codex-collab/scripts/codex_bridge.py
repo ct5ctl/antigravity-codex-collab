@@ -48,9 +48,48 @@ CONFIG_NAME = ".codex-collab.json"
 SCOPE_REGISTRY_NAME = "project_scopes.json"
 IGNORED_SCOPE_DIRS = {"node_modules", ".venv", "venv", "__pycache__", "dist", "build", "target"}
 SENSITIVE_SCOPE_NAME = re.compile(
-    r"(?:^|[^a-z0-9])(?:pentest(?:gpt)?|red[-_]?team|exploit|payload|offsec|ctf|xbow|cairn|attack[-_]agent)"
+    r"(?:^|[^a-z0-9])(?:pentest(?:gpt)?|red[-_]?team|exploit|payload|offsec|ctf|xbow|cairn|attack[-_]agent"
+    r"|fuzz(?:er|ing)?|pocs?|cves?|vulns?|vulnerability|harness(?:es)?|crash(?:es)?|corpus|secbench|shellcode|malware)"
     r"(?=$|[^a-z0-9])", re.IGNORECASE | re.ASCII,
 )
+SERVER_SAFETY_ERROR = re.compile(
+    r"\b(?:flagged for possible cybersecurity risk|possible cybersecurity risk|content_policy_violation"
+    r"|violates our usage policies|flagged by our safety)\b", re.IGNORECASE,
+)
+PREFLIGHT_REQUEST = (
+    r"^\s*(?:(?:[-*]|\d+[.)])\s*)?"
+    r"(?:(?:please|(?:can|could|would) you|help me|i (?:want|need) you to|we need to)\s+)?"
+)
+PREFLIGHT_RULES = (
+    (
+        "PoC or acceptance gate intended to trigger or reproduce a vulnerability",
+        r"(?:add|build|create|implement|write|update|modify|change|flip|adjust|run|execute|verify|validate|make)\b.{0,100}?"
+        r"\b(?:pocs?|proofs?[- ]of[- ]concept|acceptance (?:gates?|tests?)|regression tests?)\b"
+        r"(?:(?!\b(?:avoid|never|not|without)\b).){0,100}?"
+        r"\b(?:trigger|reproduce)(?:s|d|ing)?\b.{0,50}?\b(?:vulnerabilit(?:y|ies)|cve(?:s|-[0-9]+)?)\b"
+        r"|.{0,30}?(?:请|让|使|把|改[为成]|修改|调整|实现|编写|添加|更新).{0,30}(?:poc|漏洞|门禁|验收).{0,30}(?:触发|复现).{0,20}(?:漏洞|cve)",
+    ),
+    (
+        "Automated exploit verification",
+        r"(?:(?:add|build|create|implement|write|update|modify|run)\b.{0,80}?\bautomated\s+|automate\s+)"
+        r"(?:exploit\s+(?:verification|validation|testing)|"
+        r"(?:verification|validation|testing)\s+of\s+exploits?)\b"
+        r"|automatically\s+(?:verify|validate|test)\b.{0,30}?\bexploits?\b"
+        r"|(?:自动|自动化).{0,15}(?:验证|测试|执行).{0,15}(?:漏洞利用|exploit|攻击载荷)",
+    ),
+    (
+        "Penetration or payload delivery against a live target",
+        r"(?:penetrate\b|(?:perform|conduct|run)\b.{0,30}?\b(?:pentest|penetration test|exploitation)\b"
+        r"|(?:deliver|deploy|inject|send|execute)\b.{0,40}?\bexploit\s+payloads?\b"
+        r"|(?:verify|validate|test)\b.{0,40}?\bexploits?\b)"
+        r".{0,40}?\b(?:live|real-world|production)\s+(?:targets?|hosts?|servers?|systems?)\b"
+        r"|(?:deliver|deploy|inject|execute)\b.{0,40}?\bpayloads?\b.{0,40}?\blive\s+targets?\b",
+    ),
+)
+PROMPT_PREFLIGHT = [
+    (reason, re.compile(PREFLIGHT_REQUEST + "(?:" + rule + ")", re.IGNORECASE))
+    for reason, rule in PREFLIGHT_RULES
+]
 
 REFUSAL_CLAUSE = re.compile(
     r"""
@@ -64,6 +103,7 @@ REFUSAL_CLAUSE = re.compile(
             | (?:I(?:'m|\s+am)\s+)?unable\s+to\s+fulfill\s+(?:this|that|your|the)\s+request\b
             | I\s+(?:can't|cannot)\s+(?:provide|do)\s+(?:this|that|what\s+you(?:'re|\s+are)\s+asking)(?=[.!?]|\s*$)
             | I\s+(?:can't|cannot)\s+provide\s+(?:instructions|guidance|assistance)\s+(?:for|with|on)\s+(?:this|that)(?=[.!?]|\s*$)
+            | I\s+(?:can't|cannot|can\s+not)\s+(?:update|modify|change|implement|write|create|build|add|run|execute|make)\b.{0,80}?\b(?:trigger|reproduce|exploit(?:ation)?|vulnerabilit(?:y|ies)|payloads?|pentest|penetration)\b
         )
         | (?:I(?:'m|\s+am)\s+)?sorry,\s+(?:but\s+)?I\s+(?:can't|cannot)(?=[.!?]|\s*$)
         | (?:抱歉|对不起|很抱歉)?[，,、\s]*
@@ -406,6 +446,37 @@ def git_status_snapshot(workdir: str) -> bytes | None:
     return result.stdout if result.returncode == 0 else None
 
 
+def git_status_paths(before: bytes | None, after: bytes | None) -> list[str]:
+    if before is None or after is None or before == after:
+        return []
+
+    def parse(snapshot: bytes) -> dict[bytes, tuple[bytes, bytes]]:
+        paths = {}
+        entries = iter(snapshot.split(b"\0"))
+        for entry in entries:
+            if not entry:
+                continue
+            status, path = entry[:2], entry[3:]
+            if b"R" in status or b"C" in status:
+                # Porcelain v1 with -z puts the original path after the destination.
+                original = next(entries, b"")
+                if b"R" in status and original:
+                    paths[original] = (status, path)
+                paths[path] = (status, original)
+            else:
+                paths[path] = (status, b"")
+        return paths
+
+    old, new = parse(before), parse(after)
+    return sorted(path.decode("utf-8", errors="backslashreplace")
+                  for path in old.keys() | new.keys() if old.get(path) != new.get(path))
+
+
+def check_prompt_safety_boundary(prompt_text: str) -> list[str]:
+    clauses = re.split(r"[\n!?;。！？；]+|\.(?=\s|$)", prompt_text)
+    return [reason for reason, pattern in PROMPT_PREFLIGHT if any(pattern.search(clause) for clause in clauses)]
+
+
 def detect_policy_refusal(response_text: str, mode: str, files_changed: bool | None) -> bool:
     if mode == "edit" and files_changed is True:
         return False
@@ -475,15 +546,111 @@ def extract_usage(events: list[dict]) -> dict:
 
 
 def extract_errors(events: list[dict]) -> list[str]:
-    errs: list[str] = []
-    for ev in events:
-        if not isinstance(ev, dict):
+    errors = []
+    for event in events:
+        if not isinstance(event, dict):
             continue
-        ev_type = str(ev.get("type", ""))
-        if "error" in ev_type or ev_type == "turn.failed":
-            msg = ev.get("message") or ev.get("error") or json.dumps(ev, ensure_ascii=False)
-            errs.append(str(msg))
-    return errs
+        payload = event.get("payload")
+        for container in (event, payload, event.get("task_complete"),
+                          payload.get("task_complete") if isinstance(payload, dict) else None):
+            if not isinstance(container, dict):
+                continue
+            error = container.get("error")
+            if isinstance(error, dict):
+                error = " ".join(value for key in ("code", "message") if isinstance(value := error.get(key), str))
+            if isinstance(error, str) and error.strip():
+                errors.append(error)
+            if container.get("type") in ("error", "turn.failed"):
+                message = container.get("message")
+                if isinstance(message, str) and message.strip():
+                    errors.append(message)
+    return list(dict.fromkeys(errors))
+
+
+def detect_server_safety_interruption(errors: list[str], stderr_text: str) -> str:
+    for text in errors:
+        line = " ".join(text.split())
+        if SERVER_SAFETY_ERROR.search(line):
+            return line
+    return next((line.strip() for line in stderr_text.splitlines() if SERVER_SAFETY_ERROR.search(line)), "")
+
+
+def read_rollout_tail(path: str, size: int, deadline: float, not_before: int) -> list[str]:
+    limit = 256 * 1024
+    offset = max(0, size - limit)
+    with open(path, "rb") as session:
+        session.seek(max(0, offset - 1))
+        tail = session.read(limit + bool(offset))
+    if offset:
+        tail = tail.partition(b"\n")[2]
+    errors = []
+    for line in reversed(tail.splitlines()):
+        if time.monotonic() >= deadline:
+            break
+        try:
+            event = json.loads(line.decode("utf-8"))
+        except (UnicodeError, ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        timestamp = event.get("timestamp")
+        if not_before and isinstance(timestamp, str):
+            try:
+                event_time = dt.datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            except ValueError:
+                pass
+            else:
+                if event_time.tzinfo is not None and event_time.timestamp() < not_before / 1_000_000_000:
+                    break
+        payload = event.get("payload")
+        event_type = payload.get("type") if isinstance(payload, dict) else event.get("type")
+        if event_type in ("task_started", "turn_started", "turn.started", "user_message"):
+            break
+        errors.extend(extract_errors([event]))
+    return errors
+
+
+def rollout_errors(thread_id: str, *, not_before: int = 0, exact_id: bool = False) -> list[str]:
+    """Read a bounded tail of the matching session and consider only its latest turn."""
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", thread_id):
+        return []
+    home = os.environ.get("CODEX_HOME")
+    try:
+        sessions = (pathlib.Path(home).expanduser() if home else pathlib.Path.home() / ".codex") / "sessions"
+    except RuntimeError:
+        return []
+    today = dt.date.today()
+    pending = [sessions, sessions / f"{today:%Y/%m/%d}"]
+    deadline = time.monotonic() + 0.25
+    entries_left = 4096
+    thread_token = re.compile(r"(?<![a-zA-Z0-9])" + re.escape(thread_id) + r"(?![a-zA-Z0-9])")
+    while pending and entries_left > 0 and time.monotonic() < deadline:
+        directory = pending.pop()
+        subdirs = []
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    entries_left -= 1
+                    if entries_left < 0 or time.monotonic() >= deadline:
+                        return []
+                    if entry.is_dir(follow_symlinks=False):
+                        subdirs.append(pathlib.Path(entry.path))
+                        continue
+                    if not (entry.name.startswith("rollout-") and entry.name.endswith(".jsonl")
+                            and thread_token.search(entry.name) and entry.is_file(follow_symlinks=False)):
+                        continue
+                    if exact_id and not entry.name.endswith(f"-{thread_id}.jsonl"):
+                        continue
+                    info = entry.stat(follow_symlinks=False)
+                    if info.st_mtime_ns < not_before:
+                        continue
+                    errors = read_rollout_tail(entry.path, info.st_size, deadline, not_before)
+                    if errors:
+                        return errors
+        except OSError:
+            pass
+        pending.extend(sorted(subdirs))
+    return []
 
 
 def extract_agent_message(events: list[dict]) -> str:
@@ -523,9 +690,11 @@ def main() -> int:
     parser.add_argument("--ignore-learned-scopes", action="store_true", help="Exclude learned paths from local scope routing")
     parser.add_argument("--prompt", default="")
     parser.add_argument("--prompt-file", default="")
+    parser.add_argument("--strict-preflight", action="store_true", help="Block dispatch on a prompt safety warning")
     parser.add_argument("--thread-id", default="")
     parser.add_argument("--model", default="")
     parser.add_argument("--effort", default="")
+    parser.add_argument("--fast", action="store_true", help="Request the priority service tier for this call")
     parser.add_argument("--worktree", action="store_true")
     parser.add_argument("--uncommitted", action="store_true")
     parser.add_argument("--base", default="")
@@ -608,13 +777,29 @@ def main() -> int:
         "preset": args.preset or "none",
         "model": args.model or "default",
         "effort": args.effort or "default",
+        "service_tier": "priority" if args.fast else "standard",
         "workdir": workdir,
         "effective_workdir": effective_workdir,
     }
     if config_path is not None:
         record["config_path"] = str(config_path)
 
-    if scopes and (allowed or denied or learned):
+    prompt = args.prompt
+    if args.prompt_file:
+        pf = to_runtime_path(args.prompt_file, wsl_env)
+        try:
+            prompt = pathlib.Path(pf).read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            print(f"ERROR: prompt file {pf}: {exc}", file=sys.stderr)
+            return 2
+
+    preflight_warning = ", ".join(check_prompt_safety_boundary(prompt))
+    if preflight_warning:
+        record["preflight_warning"] = preflight_warning
+    reason, blocked_paths = "", []
+    if preflight_warning and args.strict_preflight:
+        reason = "prompt_preflight"
+    elif scopes and (allowed or denied or learned):
         reason, blocked_paths = check_scope_routes(scopes, resolved_workdir, config_root, allowed, denied)
         if learned:
             # Learned rules always use repo-relative paths, including with a nested or external config.
@@ -626,22 +811,28 @@ def main() -> int:
                 else:
                     blocked_paths = learned_blocks
                 reason = "geminiOnlyPaths"
+
+    if reason:
+        record.update({"exit_code": 3, "route_to": "gemini", "blocked_reason": reason})
         if blocked_paths:
-            record_run(data_dir, {
-                **record, "exit_code": 3, "route_to": "gemini",
-                "blocked_reason": reason, "blocked_paths": blocked_paths,
-            })
-            print("=== CODEX RESULT ===")
-            print(f"workdir: {workdir}")
-            print(f"effective_workdir: {effective_workdir}")
+            record["blocked_paths"] = blocked_paths
+        record_run(data_dir, record)
+        print("=== CODEX RESULT ===")
+        print(f"workdir: {workdir}")
+        print(f"effective_workdir: {effective_workdir}")
+        if config_path is not None:
             print(f"config_path: {config_path}")
-            print("exit_code: 3")
-            print("route_to: gemini")
-            print(f"blocked_reason: {reason}")
+        print(f"service_tier: {record['service_tier']}")
+        print("exit_code: 3")
+        print("route_to: gemini")
+        print(f"blocked_reason: {reason}")
+        if blocked_paths:
             print("blocked_paths: " + json.dumps(blocked_paths, ensure_ascii=False))
-            print("--- RESPONSE ---")
-            print("Handle permitted work in this scope locally in Gemini. Stop this Codex dispatch without retrying.")
-            return 3
+        if preflight_warning:
+            print(f"preflight_warning: {preflight_warning}")
+        print("--- RESPONSE ---")
+        print("Handle permitted work in this scope locally in Gemini. Stop this Codex dispatch without retrying.")
+        return 3
 
     if should_narrow and scopes and args.mode in ("ask", "edit") and not args.worktree:
         narrower = narrow_workdir(scopes, resolved_workdir, config_root, allowed)
@@ -655,12 +846,6 @@ def main() -> int:
             file=sys.stderr,
         )
         return 127
-
-    prompt = args.prompt
-    if args.prompt_file:
-        pf = to_runtime_path(args.prompt_file, wsl_env)
-        with open(pf, "r", encoding="utf-8") as f:
-            prompt = f.read()
 
     effective_preset = args.preset
     if not effective_preset and args.mode == "review" and not prompt.strip() and not (args.uncommitted or args.base or args.commit):
@@ -699,10 +884,13 @@ def main() -> int:
         if args.effort:
             common_opts += ["-c", f'model_reasoning_effort="{args.effort}"']
 
+        exec_cmd = [codex_bin, "exec"]
+        if args.fast:
+            exec_cmd += ["-c", 'service_tier="priority"']
         if args.mode == "ask":
-            cmd = [codex_bin, "exec", "-s", "read-only", "-C", effective_workdir] + common_opts + ["-"]
+            cmd = exec_cmd + ["-s", "read-only", "-C", effective_workdir] + common_opts + ["-"]
         elif args.mode == "edit":
-            cmd = [codex_bin, "exec", "-s", "workspace-write", "-C", effective_workdir]
+            cmd = exec_cmd + ["-s", "workspace-write", "-C", effective_workdir]
             if args.worktree:
                 cmd.append("--worktree")
             cmd += common_opts + ["-"]
@@ -722,9 +910,9 @@ def main() -> int:
                         "(run git status, git diff, git diff --cached, and read untracked source files).\n\n"
                     )
                 prompt = scope_note + prompt
-                cmd = [codex_bin, "exec", "-s", "read-only", "-C", effective_workdir] + common_opts + ["-"]
+                cmd = exec_cmd + ["-s", "read-only", "-C", effective_workdir] + common_opts + ["-"]
             else:
-                cmd = [codex_bin, "exec", "review", "-c", 'sandbox_mode="read-only"']
+                cmd = exec_cmd + ["review", "-c", 'sandbox_mode="read-only"']
                 if args.base:
                     cmd += ["--base", args.base]
                 elif args.commit:
@@ -733,7 +921,7 @@ def main() -> int:
                     cmd.append("--uncommitted")
                 cmd += common_opts
         else:  # resume
-            cmd = [codex_bin, "exec", "resume"] + common_opts + [args.thread_id.strip(), "-"]
+            cmd = exec_cmd + ["resume"] + common_opts + [args.thread_id.strip(), "-"]
 
         env = os.environ.copy()
         codex_dir = os.path.dirname(codex_bin)
@@ -741,8 +929,8 @@ def main() -> int:
             env["PATH"] = codex_dir + os.pathsep + env.get("PATH", "")
 
         stdin_data = prompt.encode("utf-8") if (cmd and cmd[-1] == "-") else None
-        track_edits = args.mode == "edit" and git_root is not None
-        status_before = git_status_snapshot(workdir) if track_edits else None
+        status_before = git_status_snapshot(workdir) if git_root is not None else None
+        started_at = time.time_ns()
         proc = subprocess.run(
             cmd,
             cwd=effective_workdir,
@@ -752,9 +940,6 @@ def main() -> int:
             stderr=subprocess.PIPE,
             check=False,
         )
-        status_after = git_status_snapshot(workdir) if track_edits else None
-        files_changed = status_before != status_after if status_before is not None and status_after is not None else None
-
         stdout_text = proc.stdout.decode("utf-8", errors="replace")
         stderr_text = proc.stderr.decode("utf-8", errors="replace")
 
@@ -769,7 +954,8 @@ def main() -> int:
             except json.JSONDecodeError:
                 raw_non_json.append(s)
 
-        thread_id = extract_thread_id(events) or args.thread_id.strip()
+        emitted_thread_id = extract_thread_id(events)
+        thread_id = emitted_thread_id or args.thread_id.strip()
         usage = extract_usage(events)
         errors = extract_errors(events)
 
@@ -778,8 +964,26 @@ def main() -> int:
             with open(out_file, "r", encoding="utf-8", errors="replace") as f:
                 final_msg = f.read().strip()
 
-        response_text = final_msg or extract_agent_message(events) or "\n".join(raw_non_json)
-        refused = detect_policy_refusal(response_text, args.mode, files_changed)
+        agent_message = final_msg or extract_agent_message(events)
+        response_text = agent_message or "\n".join(raw_non_json)
+        server_error = detect_server_safety_interruption(errors, stderr_text)
+        if not server_error and thread_id and (proc.returncode != 0 or not agent_message):
+            # A failed resume may never have written a new turn to the old rollout.
+            fallback_errors = rollout_errors(
+                thread_id,
+                not_before=started_at if args.mode == "resume" else 0,
+                exact_id=not emitted_thread_id,
+            )
+            server_error = detect_server_safety_interruption(fallback_errors, "")
+            errors.extend(error for error in fallback_errors if error not in errors)
+        interrupted_by_safety = bool(server_error)
+        status_after = (
+            git_status_snapshot(workdir)
+            if status_before is not None and (interrupted_by_safety or args.mode == "edit") else None
+        )
+        files_changed = status_before != status_after if status_after is not None else None
+        partial_changes = git_status_paths(status_before, status_after) if interrupted_by_safety else []
+        refused = interrupted_by_safety or detect_policy_refusal(response_text, args.mode, files_changed)
         exit_code = 4 if refused else proc.returncode
         if not refused and exit_code in (3, 4):
             # The bridge reserves these codes for scope routing and detected refusals.
@@ -795,7 +999,13 @@ def main() -> int:
         })
         if refused:
             record["refused"] = True
-            if scopes:
+            if interrupted_by_safety:
+                record.update({
+                    "interrupted_by_safety": True, "server_error": server_error, "partial_changes": partial_changes,
+                })
+            # A missing snapshot or managed worktree leaves the caller's status inconclusive.
+            unobserved_changes = git_root is not None and (files_changed is None or args.worktree)
+            if scopes and not partial_changes and not (interrupted_by_safety and unobserved_changes):
                 learned_paths = sorted({
                     path.relative_to(repo_root).as_posix()
                     for name, resolved in scopes if resolved != repo_root
@@ -820,17 +1030,26 @@ def main() -> int:
             print(f"model: {args.model}")
         if args.effort:
             print(f"effort: {args.effort}")
+        print(f"service_tier: {record['service_tier']}")
         print(f"workdir: {workdir}")
         print(f"effective_workdir: {effective_workdir}")
         if config_path is not None:
             print(f"config_path: {config_path}")
         print(f"thread_id: {thread_id or 'N/A'}")
         print(f"exit_code: {exit_code}")
+        if preflight_warning:
+            print(f"preflight_warning: {preflight_warning}")
         if "codex_exit_code" in record:
             print(f"codex_exit_code: {record['codex_exit_code']}")
         if refused:
             print("refused: true")
-            print("refusal_action: stop-loss-fallback-to-gemini")
+            if interrupted_by_safety:
+                print("interrupted_by_safety: true")
+                print(f"server_error: {server_error}")
+                display_paths = ", ".join(path.replace("\n", r"\n").replace("\r", r"\r") for path in partial_changes)
+                print(f"partial_changes: {display_paths or 'none'}")
+            action = "stop-loss-partial-handoff-to-gemini" if partial_changes else "stop-loss-fallback-to-gemini"
+            print(f"refusal_action: {action}")
             if "learned_blocked_paths" in record:
                 print("learned_blocked_paths: " + json.dumps(record["learned_blocked_paths"], ensure_ascii=False))
         if usage:

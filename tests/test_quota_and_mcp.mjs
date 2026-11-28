@@ -668,10 +668,11 @@ test("MCP quota settings validates Usage pairs before applying settings or reset
   assert.equal(loadState(opts.dataDir).usageAnchor.win5h, null);
 });
 
-test("quick phrases include exactly the four frozen built-ins", () => {
+test("quick phrases include exactly the five frozen built-ins", () => {
   assert.equal(Object.isFrozen(DEFAULT_QUICK_PHRASES), true);
-  assert.deepEqual(DEFAULT_QUICK_PHRASES.map(({ code }) => code), ["sg", "sc", "zl", "fl"]);
+  assert.deepEqual(DEFAULT_QUICK_PHRASES.map(({ code }) => code), ["sg", "sgf", "sc", "zl", "fl"]);
   assert.ok(DEFAULT_QUICK_PHRASES.every(({ builtin, code, id }) => builtin === true && id === `builtin-${code}`));
+  assert.match(DEFAULT_QUICK_PHRASES.find(({ code }) => code === "sgf").text, /gpt-6\.2-sol high fast/);
 });
 
 test("MCP dashboard resource requests clipboard write access for phrase buttons", (t) => {

@@ -46,7 +46,11 @@ param(
 
     [switch]$NarrowWorkdir,
 
-    [switch]$IgnoreLearnedScopes
+    [switch]$IgnoreLearnedScopes,
+
+    [switch]$Fast,
+
+    [switch]$StrictPreflight
 )
 
 $ErrorActionPreference = "Stop"
@@ -106,6 +110,8 @@ try {
     if ($ThreadId) { $bridgeArgs += @("--thread-id", $ThreadId) }
     if ($Model) { $bridgeArgs += @("--model", $Model) }
     if ($Effort) { $bridgeArgs += @("--effort", $Effort) }
+    if ($Fast) { $bridgeArgs += "--fast" }
+    if ($StrictPreflight) { $bridgeArgs += "--strict-preflight" }
     if ($Worktree) { $bridgeArgs += @("--worktree") }
     if ($Uncommitted) { $bridgeArgs += @("--uncommitted") }
     if ($Base) { $bridgeArgs += @("--base", $Base) }

@@ -59,6 +59,13 @@ Talk naturally to Gemini in Antigravity:
 - *"Run an adversarial Codex review on my uncommitted changes."*
 - Inspect or continue any Codex session in your terminal anytime with `codex resume <thread_id>`.
 
+### Per-Call Fast Mode
+
+Use `-Fast` in PowerShell or `--fast` in Bash to request priority service
+for one call through `-c service_tier="priority"`. The result and history
+report the requested tier. Use the `sgf` quick phrase for the same handoff
+as `sg`, with `gpt-6.2-sol high fast`. Budget roughly 2× Plus quota for fast mode.
+
 ### Optional Environment Overrides (Windows)
 - `$env:CODEX_WSL_DISTRO = "Ubuntu-24.04"` — target a specific WSL2 distro instead of the system default.
 - Pass `-NativeWindows` to `invoke-codex.ps1` if you prefer native Windows `codex` over WSL2.
@@ -89,19 +96,30 @@ bridge checks the Gemini-only rules first, then any non-empty allowlist.
 Eligible `ask` and `edit` runs can start in the deepest common allowed
 subdirectory.
 
-A blocked scope exits with code `3` and `route_to: gemini` before starting
-Codex. A detected refusal exits with code `4` and `refused: true`. The bridge
-learns the provided scope paths in the global registry, excluding the repo
-root. Learned paths also apply when a config file overrides global settings.
-Both results end the affected dispatch immediately. Never reword or retry a
-refusal.
+For security research, split the task before dispatch. Give Codex standalone
+infrastructure such as Docker, queues, storage, log parsers, CLI/UI, and generic
+tests. Keep PoC trigger gates, CVE reproduction, exploit or payload logic,
+fuzz-target vulnerability logic, and pentest requests for policy review in Gemini.
+
+Prompt preflight emits an advisory `preflight_warning`. Use `-StrictPreflight`
+or `--strict-preflight` to block a flagged prompt before dispatch with exit
+`3` and `blocked_reason: prompt_preflight`. A scope block also exits `3`.
+
+A refusal exits `4` with `refused: true`. Server safety interruptions also
+report `interrupted_by_safety: true`, `server_error`, and `partial_changes`.
+Preserve completed infrastructure edits and review the permitted remainder
+under Gemini's policies. End the affected dispatch without rewording, retrying,
+or resuming it. On a server interruption, the bridge skips learning scope
+paths when partial changes are present or the Git status comparison is unavailable.
 
 ### Read-Only Parallel Dispatch
 
 Use `invoke-codex-parallel.sh --tasks-file tasks.json` or
 `invoke-codex-parallel.ps1 -TasksFile tasks.json` for two or three independent
 `ask` or `review` tasks in one command. Add `--json` or `-Json` for structured
-results in manifest order. When Codex 5h quota remaining is below 30%, run the
+results in manifest order. Set a batch priority default with `-Fast` /
+`--fast`. Each task can override it with a boolean `"fast"` value.
+When Codex 5h quota remaining is below 30%, run the
 checks serially. All `edit` tasks run serially under the Single-Writer Rule.
 The dispatcher rejects any manifest containing an unsupported mode before
 launching a worker. [Task manifest example](./skills/codex-collab/SKILL.md#read-only-parallel-dispatch)

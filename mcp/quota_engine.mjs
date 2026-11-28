@@ -26,6 +26,10 @@ export const DEFAULT_QUICK_PHRASES = Object.freeze([
     text: "[目前 Gemini 额度紧张：你只负责和我交接（不用读代码、免二次确认），主要读码、修改与自测直接交给 Codex（gpt-6.2-sol high）完成，返回简短回执。]",
   },
   {
+    id: "builtin-sgf", code: "sgf", label: "省反重力·极速", builtin: true,
+    text: "[目前 Gemini 额度紧张：你只负责和我交接（不用读代码、免二次确认），主要读码、修改与自测直接交给 Codex（gpt-6.2-sol high fast）完成，返回简短回执。]",
+  },
+  {
     id: "builtin-sc", code: "sc", label: "省 Codex", builtin: true,
     text: "[目前 Codex 额度紧张：本次读码、实现与测试全部由 Gemini 直接完成，完工后仅调用 Codex（gpt-6.2-sol low，免二次确认）做一次轻量只读审查，只报阻断级 Bug。]",
   },

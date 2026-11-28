@@ -56,6 +56,13 @@ git clone https://github.com/ct5ctl/antigravity-codex-collab.git ~/.gemini/confi
 - *“用 Codex 对未提交代码做一次对抗式审查，重点查算法逻辑和边界条件。”*
 - 任何时候在终端运行 `codex resume <thread_id>` 均可亲自接管对应线程。
 
+### 单次极速模式
+
+PowerShell 使用 `-Fast`，Bash 使用 `--fast`，通过
+`-c service_tier="priority"` 为本次调用请求优先服务。结果和历史会记录请求的服务档位。
+快捷短语 `sgf` 沿用 `sg` 的交接流程，使用 `gpt-6.2-sol high fast`。
+极速模式按约两倍 Plus 额度消耗估算。
+
 ### 可选环境变量（Windows）
 - `$env:CODEX_WSL_DISTRO = "Ubuntu-24.04"`：指定目标 WSL2 发行版（默认使用系统默认发行版）。
 - 传 `-NativeWindows` 给 `invoke-codex.ps1` 可改用原生 Windows `codex`。
@@ -82,17 +89,25 @@ git clone https://github.com/ct5ctl/antigravity-codex-collab.git ~/.gemini/confi
 桥接脚本先检查 Gemini 专属路径，再检查非空的 Codex 允许列表。符合条件的
 `ask` 和 `edit` 可以在最深的共同允许子目录中运行。
 
-范围检查未通过时，脚本在启动 Codex 前返回退出码 `3` 和 `route_to: gemini`。
-检测到 Codex 拒绝时，脚本返回退出码 `4` 和 `refused: true`，并将已传入的范围路径自动记录到
-全局注册表，仓库根目录除外。即使配置文件覆盖全局设置，已记录的拒绝路径仍会生效。
-遇到任一结果都应立即停止对应派发。Gemini 可以按自身政策处理允许的工作，也可以请用户缩小范围。
-不得改写提示词重试或绕过拒绝。
+安全研究任务在派发前拆成两层。Docker、队列、存储、日志解析、CLI/UI 和通用测试等独立基础设施交给 Codex。
+PoC 触发验证、CVE 复现、利用或载荷逻辑、模糊测试目标的漏洞逻辑和渗透测试请求留给 Gemini 按其政策审查。
+
+提示词预检默认只输出 `preflight_warning`。启用 `-StrictPreflight` 或
+`--strict-preflight` 后，触发预警时会在派发前返回退出码 `3` 和
+`blocked_reason: prompt_preflight`。范围检查拦截同样返回退出码 `3`。
+
+拒绝时返回退出码 `4` 和 `refused: true`。服务器安全中断还会报告
+`interrupted_by_safety: true`、`server_error` 和 `partial_changes`。
+保留已完成的基础设施改动，剩余工作由 Gemini 按其政策审查，只处理允许的部分。
+立即停止对应派发，不改写、重试或恢复被中断的步骤。服务器中断时，已有部分改动或无法比较
+Git 状态都不会触发范围路径学习。
 
 ### 只读并行派发
 
 使用 `invoke-codex-parallel.sh --tasks-file tasks.json` 或
 `invoke-codex-parallel.ps1 -TasksFile tasks.json`，可用一条命令派发两到三个独立的
 `ask` 或 `review` 任务。添加 `--json` 或 `-Json` 可按任务清单顺序获得结构化结果。
+通过 `-Fast` 或 `--fast` 为整批任务请求优先服务。每个任务可用布尔值 `"fast"` 覆盖批次默认值。
 Codex 的 5 小时剩余额度低于 30% 时，改为串行检查。所有 `edit` 任务遵循单写入者规则串行执行。
 如果清单中存在不支持的模式，派发器会在启动任何工作进程前拒绝整个清单。
 [任务清单示例](./skills/codex-collab/SKILL.md#read-only-parallel-dispatch)

@@ -2,4 +2,5 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Forward all dispatcher flags, including --fast.
 exec python3 -X utf8 "$SCRIPT_DIR/codex_parallel.py" "$@"

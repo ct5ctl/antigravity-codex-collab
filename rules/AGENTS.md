@@ -12,9 +12,10 @@ The active mode is persisted locally and exposed via the `codex-collab-panel` MC
 - **Respect Pending UI Context**: If the user switches modes via the side-pane panel, an attached context note will announce the active mode — obey it immediately.
 - **Check Active Mode Before Routing Non-Trivial Tasks**: For any multi-file, non-trivial coding, debugging, or refactoring request, call `get_collab_status` first (fast local read, zero network calls) to inspect the active mode, live Codex 5h/7d quotas, auto-tracked Antigravity usage, and the computed routing recommendation.
 
-**Quick Shorthand Prefixes (`sg` / `sc` / `zl` / `fl`)** — When a chat message starts with one of these codes and a space, expand the prefix immediately and apply its routing to the rest of the message. Treat the prefix as confirmation for the calls specified below and skip routine pre-reads where indicated.
+**Quick Shorthand Prefixes (`sg` / `sgf` / `sc` / `zl` / `fl`)** — When a chat message starts with one of these codes and a space, expand the prefix immediately and apply its routing to the rest of the message. Treat the prefix as confirmation for the calls specified below and skip routine pre-reads where indicated.
 
 - `sg ` — Gemini handles handoff only. Dispatch reading, edits, and self-tests directly to Codex (`gpt-6.2-sol high`) without pre-reading code or asking again. Return a short receipt.
+- `sgf ` — Use the same handoff with `gpt-6.2-sol high` and `-Fast` / `--fast`.
 - `sc ` — Gemini reads, implements, and tests. Then call Codex (`gpt-6.2-sol low`) once without reconfirmation for a lightweight read-only review reporting only blocking bugs.
 - `zl ` — Send Codex (`gpt-6.2-astra medium`) the original request directly for an independent plan, without a Gemini draft or another confirmation. Summarize disagreements for the user to decide before implementing, then run two cross-model adversarial reviews and add regression tests.
 - `fl ` — Split along directory boundaries before dispatch. Detect and remember the split globally when needed. Keep sensitive adapters with Gemini and send only narrowed general-purpose modules to Codex (`gpt-6.2-sol medium`) without reconfirmation. On refusal, stop the dispatch immediately and handle permitted work in Gemini under its own policies.
@@ -45,10 +46,13 @@ Uses `get_collab_status` to compare **live Codex 5h/7d remaining quota & reset c
 **Before EVERY new Codex invocation** (and before starting large multi-file code edits):
 1. Combine **plan confirmation**, **division of labor** (plus a 1-line active mode / quota summary when in `codex-first` or `quota-auto`), and **Codex model/effort selection** into **one single prompt** (prefer `ask_question` with crisp choices so the user confirms once).
 2. Present **3–4 tailored `(model, reasoning_effort)` options** matched to task difficulty, marking one `(Recommended)` choice:
-   - **Light / Fast**: `gpt-6-luna` (`medium`) or `gpt-6.2-sol` (`low`) — quick sanity check, light diff review, simple tasks.
+   - **Light**: `gpt-6-luna` (`medium`) or `gpt-6.2-sol` (`low`) — quick sanity check, light diff review, simple tasks.
    - **Balanced (Standard Go-To)**: `gpt-6.2-sol` (`medium` or `high`) — go-to model for standard coding, refactoring, debugging, and daily PR/diff reviews (most cost-effective reviewer).
    - **Deep / Heavy**: `gpt-6.2-astra` (`medium` or `high`; `xhigh` only for high-stakes modules such as core algorithms, money, auth/permissions, or stubborn bugs).
-3. Wait for user confirmation before invoking Codex. *(Reuse the approved model/effort on `resume` follow-ups within the same subtask unless escalating difficulty.)*
+3. In the same confirmation, let the user choose standard or fast mode alongside model and effort. Budget roughly 2× Plus quota for fast mode.
+4. Wait for user confirmation before invoking Codex unless a quick phrase already supplies it. Reuse the approved model and effort on `resume` follow-ups within the same subtask unless escalating difficulty.
+
+Whenever a prompt or quick phrase requests Codex `fast` (for example, `gpt-6.2-sol high fast`), pass `-Fast` / `--fast` for that call. The bridge applies `-c service_tier="priority"` per invocation. The `sg` shorthand uses the standard tier by default.
 
 ## 3. Adaptive Task-Driven Workflows
 
@@ -81,7 +85,8 @@ Uses `get_collab_status` to compare **live Codex 5h/7d remaining quota & reset c
 
 - On an unfamiliar project where scope boundaries matter, run the lightweight `--detect-scope` / `-DetectScope` scan. Include any proposed boundary and global save in the normal pre-invocation confirmation. After confirmation, use `--save-scope` / `-SaveScope` to write to the plugin data directory's `project_scopes.json` and keep the project tree clean.
 - Apply scope settings from `--config`, the nearest optional `.codex-collab.json`, or the global entry, in that order. Learned refusal paths apply alongside the effective config. Pass workdir-relative paths with `-ScopePaths` / `--scope-paths` and use `narrowWorkdir` to start eligible Codex runs in the standalone module's directory.
-- **Zero-Retry Refusal Stop-Loss.** On `refused: true` (exit `4`) or `route_to: gemini` (exit `3`), stop the affected Codex dispatch immediately. Never reword, retry, or try to work around a refusal. The bridge automatically learns scoped refusal paths on exit `4`, excluding the repository root, and pre-blocks later dispatches to them. Handle permitted work in Gemini under its own policies, or ask the user to narrow the scope to standalone general-purpose modules.
+- **Two-Layer Split for Security Research.** Before dispatch, give Codex standalone infrastructure such as Docker and containers, queues, storage, log parsers, CLI/UI, and generic tests. Keep security-domain semantics such as PoC trigger or verification gates, CVE reproduction, exploit or payload logic, fuzz-target vulnerability logic, and pentest prompts out of the Codex dispatch. Review that layer in Gemini under its own policies and handle only permitted work.
+- **Zero-Retry Refusal Stop-Loss.** On `refused: true` (exit `4`) or `route_to: gemini` (exit `3`), stop the affected Codex dispatch immediately. Use `-StrictPreflight` / `--strict-preflight` to turn a prompt warning into an exit `3` before dispatch. On `interrupted_by_safety: true` with `partial_changes`, keep Codex's completed infrastructure edits and review only the remaining scope for permitted work. Never reword, retry, resume, or route an aborted step to work around a safety decision. The bridge learns non-root scoped refusal paths on exit `4` except when a server interruption has partial changes.
 
 ### Read-Only Parallel Dispatch Protocol
 

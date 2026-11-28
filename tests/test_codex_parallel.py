@@ -36,6 +36,33 @@ class TestParallel(unittest.TestCase):
         return code, stdout.getvalue(), stderr.getvalue()
 
     @mock.patch("subprocess.run")
+    def test_fast_cli_default_and_task_overrides_are_forwarded(self, run):
+        run.side_effect = lambda cmd, **kwargs: self.worker_result(cmd, 0)
+        tasks = [
+            {"mode": "ask", "prompt": "first", "model": "default"},
+            {"mode": "ask", "prompt": "second", "model": "enabled", "fast": True},
+            {"mode": "ask", "prompt": "third", "model": "disabled", "fast": False},
+        ]
+        for cli_fast in (False, True):
+            with self.subTest(cli_fast=cli_fast):
+                run.reset_mock()
+                code, _, err = self.invoke(tasks, *(["--fast"] if cli_fast else []))
+                self.assertEqual((code, err), (0, ""))
+                self.assertEqual({
+                    next(arg for arg in call.args[0] if arg.startswith("--model=")): "--fast" in call.args[0]
+                    for call in run.call_args_list
+                }, {"--model=default": cli_fast, "--model=enabled": True, "--model=disabled": False})
+
+    @mock.patch("subprocess.run")
+    def test_rejects_non_boolean_fast_without_starting_workers(self, run):
+        for value in (0, "true", None):
+            with self.subTest(value=value):
+                code, out, err = self.invoke([{"mode": "ask", "prompt": "check", "fast": value}])
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("fast must be a boolean", err)
+        run.assert_not_called()
+
+    @mock.patch("subprocess.run")
     def test_rejects_edit_and_resume_before_starting_any_worker(self, run):
         for mode in ("edit", "resume", "Ask", None, []):
             with self.subTest(mode=mode):

@@ -43,10 +43,18 @@ JSONL `thread_id` extraction, token usage reporting, and audit logging
 Before every new Codex invocation, confirm the plan, division of labor, and
 let the user pick from 3–4 `(model, effort)` options matched to task difficulty:
 
-- **Light / Fast**: `gpt-6-luna` (`medium`) or `gpt-6.2-sol` (`low`)
+- **Light** — `gpt-6-luna` (`medium`) or `gpt-6.2-sol` (`low`)
 - **Balanced (Go-To)**: `gpt-6.2-sol` (`medium` or `high` — best cost-performance for daily coding & code review)
 - **Deep / Heavy**: `gpt-6.2-astra` (`medium` or `high`; `xhigh` for high-stakes algorithms, auth/money, or extreme bugs)
 - Supported effort values: `low`, `medium`, `high`, `xhigh`, `max`, `ultra`.
+
+Offer fast mode alongside the model and effort choices. Budget roughly 2×
+Plus quota for it. Pass `-Fast` / `--fast` whenever the user requests fast
+mode, including via the `sgf` quick phrase (`gpt-6.2-sol high fast`). The
+`sg` phrase uses standard by default. The flag applies
+`-c service_tier="priority"` to the current call and leaves the Codex config
+file untouched. The bridge reports the requested `service_tier` in the result
+and audit history.
 
 ## Built-In Prompt Presets (`-Preset` / `--preset`)
 
@@ -173,7 +181,7 @@ original workdir. Results report `effective_workdir` and, when loaded,
 | Exit code | Result |
 | --- | --- |
 | `2` | Usage, scope path, or config error |
-| `3` | Scope routed to Gemini before Codex starts (`route_to: gemini`) |
+| `3` | Scope or strict preflight routed to Gemini before Codex starts (`route_to: gemini`) |
 | `4` | Policy refusal stop-loss (`refused: true`) |
 
 On exit `3` or `4` with the corresponding result marker, stop immediately.
@@ -181,12 +189,26 @@ Never reword, retry, or work around a refusal. Gemini can handle permitted
 work under its own policies or ask the user to narrow the scope to standalone
 general-purpose modules.
 
-On exit `4`, provided scope paths are learned in the global registry and
-reported as `learned_blocked_paths` in the result and audit history. The repo
-root is excluded. The learned paths augment `geminiOnlyPaths` even with an
-explicit config. `--ignore-learned-scopes` / `-IgnoreLearnedScopes` excludes
-those additions from local routing for that invocation. The zero-retry rule
-still applies.
+Before dispatching security research, split standalone infrastructure (Docker,
+queues, storage, log parsing, CLI/UI, generic tests) from security-domain
+semantics (PoC and CVE reproduction, exploit or payload logic, fuzz-target
+vulnerability logic, pentest prompts). Send the infrastructure to Codex and
+review the security-domain layer in Gemini under its own policies.
+
+Prompt preflight reports `preflight_warning` for explicit vulnerability-trigger
+or offensive-validation requests. Use `-StrictPreflight` / `--strict-preflight`
+to stop on a warning before starting Codex, with `blocked_reason: prompt_preflight`.
+
+A server safety interruption exits `4` with `interrupted_by_safety: true`,
+`server_error`, and `partial_changes` in the result and audit history. Preserve
+completed infrastructure edits when paths are listed and review only the
+permitted remainder in Gemini. The zero-retry rule applies to resumes too.
+The bridge learns supplied non-root scope paths on exit `4`. A server
+interruption skips learning when partial changes are present or the Git
+snapshot is unavailable for the checkout used by Codex. Learned paths augment
+`geminiOnlyPaths`, including under explicit config.
+`--ignore-learned-scopes` / `-IgnoreLearnedScopes` excludes those additions
+from local routing for one invocation.
 
 ## Read-Only Parallel Dispatch
 
@@ -218,7 +240,9 @@ bash ./scripts/invoke-codex-parallel.sh --tasks-file tasks.json --workdir /path/
 
 `python3 ./scripts/codex_parallel.py` accepts the same flags as the shell launcher.
 The manifest may also be a bare task array. Add `--data-dir` and `--config`
-to set worker defaults. `--max-workers` overrides the manifest setting, with
+to set worker defaults. Use `-Fast` / `--fast` to request priority for the
+batch. A task's boolean `"fast"` overrides the batch default.
+`--max-workers` overrides the manifest setting, with
 a CLI range of 1–4 and a default of up to three workers. Omit `--json` for
 the text report. Both formats follow
 manifest order and include every result. The aggregate exit code is the first

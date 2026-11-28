@@ -14,7 +14,9 @@ param(
 
     [string]$Distro = "",
 
-    [switch]$NativeWindows
+    [switch]$NativeWindows,
+
+    [switch]$Fast
 )
 
 $ErrorActionPreference = "Stop"
@@ -73,6 +75,7 @@ if ($PSBoundParameters.ContainsKey("MaxWorkers")) { $dispatchArgs += "--max-work
 if ($Config) { $dispatchArgs += "--config=$Config" }
 if ($DataDir) { $dispatchArgs += "--data-dir=$DataDir" }
 if ($Json) { $dispatchArgs += "--json" }
+if ($Fast) { $dispatchArgs += "--fast" }
 
 $runnerArgs = @("-X", "utf8", $dispatcher) + $dispatchArgs
 if ($useWsl) {

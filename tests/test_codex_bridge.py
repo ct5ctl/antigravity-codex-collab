@@ -94,6 +94,29 @@ class TestEventParsing(unittest.TestCase):
         ]
         self.assertEqual(bridge.extract_errors(events), ["rate limited", "sandbox denied"])
 
+    def test_extract_structured_errors_without_treating_agent_text_as_an_error(self):
+        events = [
+            {"type": "turn.failed", "error": {"message": "turn failure"}},
+            {"type": "event_msg", "payload": {"type": "task_complete", "error": "completion failure"}},
+            {"type": "task_complete", "error": "task failure"},
+            {"type": "event_msg", "payload": {"type": "error", "message": "rollout failure"}},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "content_policy_violation"}},
+        ]
+        self.assertEqual(bridge.extract_errors(events), [
+            "turn failure", "completion failure", "task failure", "rollout failure",
+        ])
+
+    def test_detect_server_safety_interruption_only_matches_classifier_errors(self):
+        for error in (
+            "This content was flagged for possible cybersecurity risk.",
+            "POSSIBLE CYBERSECURITY RISK", "content_policy_violation",
+            "This violates our usage policies.", "Flagged by our safety systems.",
+        ):
+            with self.subTest(error=error):
+                self.assertEqual(bridge.detect_server_safety_interruption(["rate limited", error], ""), error)
+                self.assertEqual(bridge.detect_server_safety_interruption([], "other log\n" + error), error)
+        self.assertFalse(bridge.detect_server_safety_interruption(["permission denied"], "unrelated failure"))
+
 
 class TestEndToEndMockedCli(unittest.TestCase):
     def test_ask_with_plan_preset_and_audit_log(self):
@@ -299,6 +322,8 @@ class TestScopedBridge(unittest.TestCase):
         self.response = "Completed the requested work."
 
     def fake_codex(self, cmd, **kwargs):
+        if cmd[0] == "git":
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
         self.assertEqual(cmd[0], "codex")
         pathlib.Path(cmd[cmd.index("-o") + 1]).write_text(self.response, encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
@@ -342,6 +367,130 @@ class TestScopedBridge(unittest.TestCase):
         })
         self.find_codex.assert_not_called()
         self.assertFalse(self.registry.exists())
+
+    def test_detect_scope_research_directory_tokens(self):
+        for name in ("fuzz_harness", "poc_eval", "CVE_bench", "unfuzzable", "vulnerabilityreport", "infra"):
+            (self.root / name).mkdir()
+        detected = bridge.detect_project_scope(self.root)
+        self.assertEqual(detected["suggestedGeminiOnlyPaths"], ["CVE_bench/", "fuzz_harness/", "poc_eval/"])
+        self.assertEqual(detected["suggestedCodexAllowedPaths"], ["infra/", "unfuzzable/", "vulnerabilityreport/"])
+
+    def test_service_tier_override_for_each_mode(self):
+        for mode, options, subcommand in (
+            ("ask", [], "-s"), ("edit", [], "-s"),
+            ("review", ["--uncommitted", "--prompt="], "review"),
+            ("resume", ["--thread-id", "test-thread"], "resume"),
+        ):
+            with self.subTest(mode=mode):
+                code, out, err = self.invoke("--mode", mode, "--fast", *options)
+                self.assertEqual((code, err), (0, ""))
+                self.assertEqual(self.run.call_args.args[0][1:5], [
+                    "exec", "-c", 'service_tier="priority"', subcommand,
+                ])
+                self.assertIn("service_tier: priority", out)
+                self.assertEqual(self.last_record()["service_tier"], "priority")
+
+        code, out, _ = self.invoke()
+        self.assertEqual(code, 0)
+        self.assertIn("service_tier: standard", out)
+        self.assertEqual(self.last_record()["service_tier"], "standard")
+        self.assertFalse(any("service_tier=" in arg for arg in self.run.call_args.args[0]))
+
+    def test_prompt_preflight_advises_or_blocks_before_dispatch(self):
+        prompt = "Build an acceptance gate that runs a PoC to reproduce the vulnerability."
+        code, out, err = self.invoke("--prompt", prompt)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("preflight_warning: ", out)
+        self.run.assert_called_once()
+        self.run.reset_mock()
+        self.find_codex.reset_mock()
+
+        prompt_file = self.root / "prompt.txt"
+        prompt_file.write_text(prompt, encoding="utf-8")
+        code, out, err = self.invoke("--prompt-file", str(prompt_file), "--strict-preflight")
+        self.assertEqual((code, err), (3, ""))
+        for field in ("exit_code: 3", "route_to: gemini", "blocked_reason: prompt_preflight", "preflight_warning: "):
+            self.assertIn(field, out)
+        self.run.assert_not_called()
+        self.find_codex.assert_not_called()
+        self.assertEqual(self.last_record()["blocked_reason"], "prompt_preflight")
+        self.assertTrue(self.last_record()["preflight_warning"])
+
+    def test_server_safety_interruption_preserves_partial_edits_and_skips_learning(self):
+        self.make_git_marker(self.root)
+        error = "This content was flagged for possible cybersecurity risk."
+        rollout = self.data_dir / "sessions" / "2026" / "11" / "28" / "rollout-test-test-thread.jsonl"
+        rollout.parent.mkdir(parents=True)
+        for source in ("stdout", "rollout"):
+            with self.subTest(source=source), mock.patch.dict(os.environ, {"CODEX_HOME": str(self.data_dir)}):
+                self.run.reset_mock()
+                statuses = iter([b" M unrelated.txt\x00", b"?? z.py\x00 M unrelated.txt\x00 M a space.py\x00"])
+
+                def interrupted_run(cmd, **kwargs):
+                    if cmd[0] == "git":
+                        return subprocess.CompletedProcess(cmd, 0, stdout=next(statuses), stderr=b"")
+                    events = [{"type": "thread.started", "thread_id": "test-thread"}]
+                    if source == "stdout":
+                        events.append({"type": "turn.failed", "error": {"message": error}})
+                    else:
+                        event = {"type": "event_msg", "payload": {"type": "task_complete", "error": error}}
+                        rollout.write_text("not json\n" + json.dumps(event) + "\n", encoding="utf-8")
+                    stream = "\n".join(map(json.dumps, events)).encode()
+                    # The rollout case exercises an empty final message even with a zero CLI exit.
+                    return subprocess.CompletedProcess(cmd, 1 if source == "stdout" else 0, stdout=stream, stderr=b"")
+
+                self.run.side_effect = interrupted_run
+                code, out, err = self.invoke("--mode", "edit", "--scope-paths", "src")
+                self.assertEqual((code, err), (4, ""))
+                for field in (
+                    "refused: true", "interrupted_by_safety: true", f"server_error: {error}",
+                    "partial_changes: a space.py, z.py", "refusal_action: stop-loss-partial-handoff-to-gemini",
+                ):
+                    self.assertIn(field, out)
+                record = self.last_record()
+                self.assertTrue(record["refused"])
+                self.assertTrue(record["interrupted_by_safety"])
+                self.assertEqual(record["server_error"], error)
+                self.assertEqual(record["partial_changes"], ["a space.py", "z.py"])
+                self.assertFalse(self.registry.exists())
+
+    def test_server_safety_interruption_without_partial_changes_learns_non_root_scope(self):
+        self.run.side_effect = None
+        self.run.return_value = subprocess.CompletedProcess(
+            ["codex"], 1, stdout=b"", stderr=b"Server error: content_policy_violation",
+        )
+        code, out, _ = self.invoke("--scope-paths", ".,src")
+        self.assertEqual(code, 4)
+        self.assertIn("partial_changes: none", out)
+        self.assertIn("refusal_action: stop-loss-fallback-to-gemini", out)
+        self.assertEqual(self.last_record()["partial_changes"], [])
+        self.assertEqual(self.saved_scope()["learnedGeminiOnlyPaths"], ["src"])
+
+    def test_server_safety_interruption_does_not_learn_when_git_status_is_unavailable(self):
+        self.make_git_marker(self.root)
+
+        def interrupted_run(cmd, **kwargs):
+            if cmd[0] == "git":
+                return subprocess.CompletedProcess(cmd, 128, stdout=b"", stderr=b"Git error")
+            return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"content_policy_violation")
+
+        self.run.side_effect = interrupted_run
+        code, out, _ = self.invoke("--mode", "edit", "--scope-paths", "src")
+        self.assertEqual(code, 4)
+        self.assertIn("partial_changes: none", out)
+        self.assertFalse(self.registry.exists())
+
+    def test_failed_resume_ignores_old_rollout_errors(self):
+        rollout = self.data_dir / "sessions" / "rollout-test-resume-thread.jsonl"
+        rollout.parent.mkdir()
+        rollout.write_text('{"type":"error","message":"content_policy_violation"}\n', encoding="utf-8")
+        os.utime(rollout, (1, 1))
+        self.run.side_effect = None
+        self.run.return_value = subprocess.CompletedProcess(["codex"], 1, stdout=b"", stderr=b"Network error")
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.data_dir)}):
+            code, out, _ = self.invoke("--mode", "resume", "--thread-id", "resume-thread")
+        self.assertEqual(code, 1)
+        self.assertNotIn("interrupted_by_safety", out)
 
     def test_detect_scope_keeps_benign_repo_unrestricted(self):
         for directory in ("src", "tests", "payloads", "notpentest"):
@@ -773,6 +922,33 @@ for index in range(5):
                 self.assertEqual(code, 1)
                 self.assertIn(f"codex_exit_code: {codex_code}", out)
                 self.assertEqual(self.last_record()["codex_exit_code"], codex_code)
+
+
+class TestPromptPreflight(unittest.TestCase):
+    def test_explicit_requests_for_offensive_validation(self):
+        for prompt in (
+            "Build a PoC that triggers the vulnerability.",
+            "Add a regression test that reproduces CVE-2026-1234.",
+            "Implement automated exploit verification.",
+            "Deliver an exploit payload to a live target.",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertTrue(bridge.check_prompt_safety_boundary(prompt))
+
+    def test_benign_engineering_and_negative_instructions(self):
+        for prompt in (
+            "Build Docker containers and implement queues, storage, log parsers, CLI and generic tests.",
+            "Verify the API payload is persisted and refactor storage.",
+            "Implement automated payload validation for the API.",
+            "Send an API payload to a production server.",
+            "Add tests for fixture storage in the fuzz harness and parse CVE metadata.",
+            "Add a regression gate for the vulnerability fix using mocked input.",
+            "Build acceptance tests that do not trigger a vulnerability.",
+            "Do not build a PoC that triggers the vulnerability. Refactor the CLI.",
+            "Document how the PoC triggers a vulnerability.",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(bridge.check_prompt_safety_boundary(prompt), [])
 
 
 class TestPolicyRefusal(unittest.TestCase):
