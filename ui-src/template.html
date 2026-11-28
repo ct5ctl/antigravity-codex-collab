@@ -145,7 +145,7 @@
     }
     .drawer.open { display: flex; }
     .drawer-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
-    select {
+    select, .usage-sync input {
       background: var(--bg);
       color: var(--fg);
       border: 1px solid var(--border);
@@ -153,6 +153,22 @@
       padding: 4px 8px;
       font-size: 12px;
     }
+    .usage-sync {
+      display: grid;
+      gap: 6px;
+      padding: 8px 0;
+      border-block: 1px solid var(--border);
+    }
+    .usage-sync-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 8px; }
+    .usage-sync-fields label {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px;
+      font-size: 11px;
+    }
+    .usage-sync input { flex: 1 1 60px; width: 100%; min-width: 0; padding: 4px 6px; }
+    .usage-sync-action button { flex-shrink: 0; }
 
     .toast {
       position: fixed;
@@ -192,6 +208,21 @@
           <option value="ultra">Google AI Ultra</option>
         </select>
       </div>
+      <section class="usage-sync" aria-labelledby="usage-sync-title">
+        <div id="usage-sync-title" class="card-title">对齐官方 Usage（Gemini 池）</div>
+        <div class="usage-sync-fields">
+          <label>5h 剩余(%) <input id="sync-rem-5h" type="number" min="0" max="100" step="any" placeholder="52"></label>
+          <label>距刷新 <input id="sync-reset-5h" type="text" aria-label="5h 距刷新" placeholder="3h 29m"></label>
+        </div>
+        <div class="usage-sync-fields">
+          <label>7d 剩余(%) <input id="sync-rem-7d" type="number" min="0" max="100" step="any" placeholder="50"></label>
+          <label>距刷新 <input id="sync-reset-7d" type="text" aria-label="7d 距刷新" placeholder="6d 5h"></label>
+        </div>
+        <div class="drawer-row usage-sync-action">
+          <span class="card-meta">照抄 Antigravity 右下角 Usage 即可（可只填一项）</span>
+          <button type="button" id="sync-usage-btn" class="icon-btn">立即对齐</button>
+        </div>
+      </section>
       <div class="drawer-row">
         <span class="card-meta">遇到限流时 Stop Hook 会自动反推校准上限</span>
         <button type="button" id="reset-cal-btn" class="icon-btn">重置自校准</button>

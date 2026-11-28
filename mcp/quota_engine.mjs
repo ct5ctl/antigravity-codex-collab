@@ -2,7 +2,7 @@
  * Cross-platform, zero-dependency quota & telemetry engine for Antigravity + OpenAI Codex.
  *
  * State files are structurally split to eliminate cross-process write races:
- * - collab_mode.json        : user-selected mode & plan settings (written by MCP server / CLI)
+ * - collab_mode.json        : user-selected mode, plan settings & official Usage anchor
  * - collab_calibration.json : automatic Stop-hook rate-limit events & pool ceilings (written by hook)
  *
  * Data sources (100% local, zero external polling):
@@ -23,18 +23,18 @@ export const VALID_MODES = ["balanced", "codex-first", "quota-auto"];
 export const PLAN_BASELINES = Object.freeze({
   free: {
     label: "Free",
-    budget5h: 1_500_000,
-    budget7d: 8_000_000,
+    budget5h: 3_000_000,
+    budget7d: 12_000_000,
   },
   pro: {
     label: "Google AI Pro",
-    budget5h: 6_000_000,
-    budget7d: 40_000_000,
+    budget5h: 13_000_000,
+    budget7d: 50_000_000,
   },
   ultra: {
     label: "Google AI Ultra",
-    budget5h: 25_000_000,
-    budget7d: 180_000_000,
+    budget5h: 55_000_000,
+    budget7d: 220_000_000,
   },
 });
 
@@ -44,6 +44,7 @@ export function isValidPlan(plan) {
 
 const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+const WINDOW_LENGTH_MS = { "5h": FIVE_HOURS_MS, "7d": SEVEN_DAYS_MS };
 const CODEX_WSL_CACHE_TTL_MS = 15_000;
 
 let wslCodexCache = { fetchedAt: 0, snapshot: null };
@@ -73,6 +74,7 @@ export function defaultModeState() {
     antigravityPlan: "pro",
     customBudget5h: null,
     customBudget7d: null,
+    usageAnchor: null,
     updatedAt: new Date().toISOString(),
   };
 }
@@ -123,6 +125,27 @@ function writeJsonAtomic(filePath, obj) {
   }
 }
 
+function normalizeUsageAnchor(anchor) {
+  if (anchor?.pool !== "gemini" || !Number.isFinite(anchor.syncedAtMs)) return null;
+  const normalizeWindow = (win) => {
+    if (
+      !Number.isFinite(win?.remainingPercent) || win.remainingPercent < 0 || win.remainingPercent > 100 ||
+      !Number.isFinite(win.resetsAtMs) || Math.abs(win.resetsAtMs) > 8.64e15 ||
+      !Number.isFinite(win.weightedAtSync) || win.weightedAtSync < 0
+    ) return null;
+    const { remainingPercent, resetsAtMs, weightedAtSync, inferredBudget } = win;
+    return {
+      remainingPercent,
+      resetsAtMs,
+      weightedAtSync,
+      inferredBudget: Number.isFinite(inferredBudget) && inferredBudget > 0 ? inferredBudget : null,
+    };
+  };
+  const win5h = normalizeWindow(anchor.win5h);
+  const win7d = normalizeWindow(anchor.win7d);
+  return win5h || win7d ? { pool: "gemini", syncedAtMs: anchor.syncedAtMs, win5h, win7d } : null;
+}
+
 export function loadModeState(dataDir = defaultDataDir()) {
   const base = defaultModeState();
   const raw = readJsonSafe(modeFilePath(dataDir)) || readJsonSafe(legacyStateFilePath(dataDir));
@@ -133,6 +156,7 @@ export function loadModeState(dataDir = defaultDataDir()) {
     antigravityPlan: isValidPlan(raw.antigravityPlan) ? raw.antigravityPlan : base.antigravityPlan,
     customBudget5h: typeof raw.customBudget5h === "number" ? raw.customBudget5h : null,
     customBudget7d: typeof raw.customBudget7d === "number" ? raw.customBudget7d : null,
+    usageAnchor: normalizeUsageAnchor(raw.usageAnchor),
     updatedAt: raw.updatedAt || base.updatedAt,
   };
   return merged;
@@ -148,6 +172,9 @@ export function saveModeState(partial, dataDir = defaultDataDir()) {
     antigravityPlan: isValidPlan(partial?.antigravityPlan ?? cur.antigravityPlan)
       ? (partial?.antigravityPlan ?? cur.antigravityPlan)
       : "pro",
+    usageAnchor: Object.hasOwn(partial ?? {}, "usageAnchor")
+      ? normalizeUsageAnchor(partial.usageAnchor)
+      : cur.usageAnchor,
     updatedAt: new Date().toISOString(),
   };
   writeJsonAtomic(modeFilePath(dataDir), next);
@@ -190,8 +217,7 @@ export function saveCalibrationState(partial, dataDir = defaultDataDir()) {
 export function resetCalibrationState(dataDir = defaultDataDir()) {
   const fresh = defaultCalibrationState();
   writeJsonAtomic(calibrationFilePath(dataDir), fresh);
-  // Also clear legacy custom budgets from mode state if present
-  saveModeState({ customBudget5h: null, customBudget7d: null }, dataDir);
+  saveModeState({ customBudget5h: null, customBudget7d: null, usageAnchor: null }, dataDir);
   return fresh;
 }
 
@@ -483,66 +509,49 @@ export function getAntigravityBrainRoots(explicitRoots = null) {
   ].filter((p) => fs.existsSync(p));
 }
 
-function createEmptyPoolAcc() {
-  return {
-    calls5h: 0,
-    calls7d: 0,
-    weighted5h: 0,
-    weighted7d: 0,
-    rawTokens5h: 0,
-    rawTokens7d: 0,
-    earliest5hMs: null,
-    earliest7dMs: null,
-  };
+export function parseDurationHours(input) {
+  let hours = input;
+  if (typeof input === "string") {
+    const value = input.trim();
+    if (/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(value)) {
+      hours = Number(value);
+    } else {
+      const parts = /^(?:(\d+(?:\.\d+)?)\s*d\s*)?(?:(\d+(?:\.\d+)?)\s*h\s*)?(?:(\d+(?:\.\d+)?)\s*m)?$/i.exec(value);
+      if (!parts) return null;
+      hours = Number(parts[1] || 0) * 24 + Number(parts[2] || 0) + Number(parts[3] || 0) / 60;
+    }
+  }
+  return Number.isFinite(hours) && hours > 0 ? hours : null;
 }
 
-function finalizePoolUsage(acc, { budget5h, budget7d, inCooldown, nowMs }) {
-  let used5hPct = Math.min(100, (acc.weighted5h / Math.max(1, budget5h)) * 100);
-  if (inCooldown && used5hPct < 92) used5hPct = 92;
-  const used7dPct = Math.min(100, (acc.weighted7d / Math.max(1, budget7d)) * 100);
+export function validateUsageAnchorParams(params) {
+  if (!params || typeof params !== "object" || Array.isArray(params)) {
+    return "Usage sync parameters must be an object.";
+  }
+  let hasPair = false;
+  for (const [window, durationMs] of Object.entries(WINDOW_LENGTH_MS)) {
+    const percentKey = `rem${window}Percent`;
+    const durationKey = `reset${window}Hours`;
+    if (!Object.hasOwn(params, percentKey) && !Object.hasOwn(params, durationKey)) continue;
 
-  const hoursUntil5hRelease =
-    acc.earliest5hMs !== null
-      ? Math.max(0.01, Number(((acc.earliest5hMs + FIVE_HOURS_MS - nowMs) / 3_600_000).toFixed(2)))
-      : null;
-  const hoursUntil7dRelease =
-    acc.earliest7dMs !== null
-      ? Math.max(0.01, Number(((acc.earliest7dMs + SEVEN_DAYS_MS - nowMs) / 3_600_000).toFixed(2)))
-      : null;
-
-  return {
-    window5h: {
-      calls: acc.calls5h,
-      weightedTokens: acc.weighted5h,
-      rawTokens: acc.rawTokens5h,
-      budgetWeightedTokens: budget5h,
-      usedPercent: Number(used5hPct.toFixed(1)),
-      remainingPercent: Number(Math.max(0, 100 - used5hPct).toFixed(1)),
-      hoursUntilNextRelease: hoursUntil5hRelease,
-    },
-    window7d: {
-      calls: acc.calls7d,
-      weightedTokens: acc.weighted7d,
-      rawTokens: acc.rawTokens7d,
-      budgetWeightedTokens: budget7d,
-      usedPercent: Number(used7dPct.toFixed(1)),
-      remainingPercent: Number(Math.max(0, 100 - used7dPct).toFixed(1)),
-      hoursUntilNextRelease: hoursUntil7dRelease,
-    },
-  };
+    const percent = params[percentKey];
+    const hours = params[durationKey];
+    if (!Object.hasOwn(params, percentKey) || !Object.hasOwn(params, durationKey)) {
+      return `Provide both remaining percentage and reset duration for the ${window} window.`;
+    }
+    if (!Number.isFinite(percent) || percent < 0 || percent > 100) {
+      return `${percentKey} must be a number between 0 and 100.`;
+    }
+    const maxHours = durationMs / 3_600_000;
+    if (!Number.isFinite(hours) || hours <= 0 || hours > maxHours) {
+      return `The ${window} reset duration must be greater than 0 and at most ${maxHours} hours.`;
+    }
+    hasPair = true;
+  }
+  return hasPair ? null : "Provide at least one Usage window.";
 }
 
-export function readAntigravityUsage({ brainRoots = null, state = null, nowMs = Date.now() } = {}) {
-  const st = state || loadState();
-  const roots = getAntigravityBrainRoots(brainRoots);
-  const cutoff7d = nowMs - SEVEN_DAYS_MS;
-  const cutoff5h = nowMs - FIVE_HOURS_MS;
-
-  const poolAccs = {
-    gemini: createEmptyPoolAcc(),
-    claude_gpt: createEmptyPoolAcc(),
-  };
-  const byModel7d = new Map();
+function scanAntigravityTranscripts(roots, cutoffMs, latestMs, onRecord) {
   let scannedConversations = 0;
 
   for (const root of roots) {
@@ -561,7 +570,7 @@ export function readAntigravityUsage({ brainRoots = null, state = null, nowMs = 
       } catch {
         continue;
       }
-      if (stat.mtimeMs < cutoff7d) continue;
+      if (stat.mtimeMs < cutoffMs) continue;
       scannedConversations++;
 
       let content;
@@ -581,36 +590,147 @@ export function readAntigravityUsage({ brainRoots = null, state = null, nowMs = 
         }
         if (rec.type !== "PLANNER_RESPONSE" || !rec.created_at) continue;
         const tsMs = Date.parse(rec.created_at);
-        if (!Number.isFinite(tsMs) || tsMs < cutoff7d || tsMs > nowMs + 60_000) continue;
+        if (!Number.isFinite(tsMs) || tsMs < cutoffMs || tsMs > latestMs) continue;
 
         const model = rec.model || "unknown";
         const poolName = getModelPool(model);
-        const acc = poolAccs[poolName] || poolAccs.gemini;
         const inp = Number(rec.input_tokens) || 0;
         const cached = Number(rec.cache_read_tokens) || 0;
         const out = Number(rec.output_tokens) || 0;
         const weighted = computeWeightedTokens(inp, cached, out, model);
         const rawTok = inp + cached + out;
 
-        acc.calls7d++;
-        acc.weighted7d += weighted;
-        acc.rawTokens7d += rawTok;
-        if (acc.earliest7dMs === null || tsMs < acc.earliest7dMs) acc.earliest7dMs = tsMs;
-
-        const curM = byModel7d.get(model) || { model, pool: poolName, calls: 0, weightedTokens: 0 };
-        curM.calls += 1;
-        curM.weightedTokens += weighted;
-        byModel7d.set(model, curM);
-
-        if (tsMs >= cutoff5h) {
-          acc.calls5h++;
-          acc.weighted5h += weighted;
-          acc.rawTokens5h += rawTok;
-          if (acc.earliest5hMs === null || tsMs < acc.earliest5hMs) acc.earliest5hMs = tsMs;
-        }
+        onRecord(tsMs, model, poolName, weighted, rawTok);
       }
     }
   }
+  return scannedConversations;
+}
+
+export function syncAntigravityUsageAnchor(
+  params,
+  { dataDir = defaultDataDir(), brainRoots = null, nowMs = Date.now() } = {}
+) {
+  const error = validateUsageAnchorParams(params);
+  if (error) throw new Error(error);
+
+  const mode = loadModeState(dataDir);
+  const plan = PLAN_BASELINES[mode.antigravityPlan];
+  const usageAnchor = {
+    pool: "gemini",
+    syncedAtMs: nowMs,
+    win5h: mode.usageAnchor?.win5h ?? null,
+    win7d: mode.usageAnchor?.win7d ?? null,
+  };
+  const windows = [];
+  for (const [window, durationMs] of Object.entries(WINDOW_LENGTH_MS)) {
+    if (!Object.hasOwn(params, `rem${window}Percent`)) continue;
+    const resetsAtMs = nowMs + params[`reset${window}Hours`] * 3_600_000;
+    const anchor = {
+      remainingPercent: params[`rem${window}Percent`],
+      resetsAtMs,
+      weightedAtSync: 0,
+      inferredBudget: null,
+    };
+    usageAnchor[`win${window}`] = anchor;
+    windows.push({ anchor, startMs: resetsAtMs - durationMs, planBudget: plan[`budget${window}`] });
+  }
+
+  const cutoffMs = Math.min(...windows.map((window) => window.startMs));
+  scanAntigravityTranscripts(getAntigravityBrainRoots(brainRoots), cutoffMs, nowMs,
+    (tsMs, _model, poolName, weighted) => {
+      if (poolName !== "gemini") return;
+      for (const { anchor, startMs } of windows) {
+        if (tsMs >= startMs) anchor.weightedAtSync += weighted;
+      }
+    }
+  );
+  for (const { anchor, planBudget } of windows) {
+    const usedPercent = 100 - anchor.remainingPercent;
+    if (usedPercent >= 10 && anchor.weightedAtSync > 0) {
+      const rawBudget = Math.round(anchor.weightedAtSync / (usedPercent / 100));
+      anchor.inferredBudget = Math.max(Math.round(planBudget * 0.25), Math.min(Math.round(planBudget * 5), rawBudget));
+    }
+  }
+  return saveModeState({ usageAnchor }, dataDir);
+}
+
+function createWindowAcc(lengthMs, nowMs, anchor = null) {
+  const active = Boolean(anchor && nowMs < anchor.resetsAtMs);
+  const slidingStartMs = nowMs - lengthMs;
+  // After an official reset, the next sliding window starts at that reset or later.
+  const startMs = active ? anchor.resetsAtMs - lengthMs : Math.max(slidingStartMs, anchor?.resetsAtMs ?? -Infinity);
+  const endMs = active ? anchor.resetsAtMs : Infinity;
+  return {
+    anchor, active, startMs, endMs, lengthMs,
+    calls: 0, weighted: 0, weightedThroughNow: 0, rawTokens: 0, earliestMs: null,
+  };
+}
+
+function accumulateWindow(acc, tsMs, weighted, rawTokens, nowMs) {
+  acc.calls++;
+  acc.weighted += weighted;
+  acc.rawTokens += rawTokens;
+  if (acc.active && tsMs <= nowMs) acc.weightedThroughNow += weighted;
+  if (acc.earliestMs === null || tsMs < acc.earliestMs) acc.earliestMs = tsMs;
+}
+
+function finalizeWindowUsage(acc, budget, nowMs, inCooldown = false) {
+  // Use the stored token count as the baseline so resyncing the other window
+  // cannot change this window's live deduction.
+  const delta = acc.active ? Math.max(0, acc.weightedThroughNow - acc.anchor.weightedAtSync) : acc.weighted;
+  const remainingAtSync = acc.active ? acc.anchor.remainingPercent : 100;
+  const remaining = Math.max(0, remainingAtSync - (delta / Math.max(1, budget)) * 100);
+  const cappedRemaining = inCooldown ? Math.min(8, remaining) : remaining;
+  const slidingReleaseMs = acc.earliestMs === null ? null : acc.earliestMs + acc.lengthMs;
+  const releaseMs = acc.active ? acc.anchor.resetsAtMs : slidingReleaseMs;
+
+  return {
+    calls: acc.calls,
+    weightedTokens: acc.weighted,
+    rawTokens: acc.rawTokens,
+    budgetWeightedTokens: budget,
+    usedPercent: Number((100 - cappedRemaining).toFixed(1)),
+    remainingPercent: acc.active && delta === 0 ? cappedRemaining : Number(cappedRemaining.toFixed(1)),
+    hoursUntilNextRelease: releaseMs === null
+      ? null
+      : Math.max(0.01, Number(((releaseMs - nowMs) / 3_600_000).toFixed(2))),
+    anchored: acc.active,
+    resetsAt: acc.active ? new Date(releaseMs).toISOString() : null,
+  };
+}
+
+export function readAntigravityUsage({ brainRoots = null, state = null, nowMs = Date.now() } = {}) {
+  const st = state || loadState();
+  const anchor = st.usageAnchor?.pool === "gemini" ? st.usageAnchor : null;
+  const poolAccs = {
+    gemini: {
+      fiveHour: createWindowAcc(FIVE_HOURS_MS, nowMs, anchor?.win5h),
+      weekly: createWindowAcc(SEVEN_DAYS_MS, nowMs, anchor?.win7d),
+    },
+    claude_gpt: {
+      fiveHour: createWindowAcc(FIVE_HOURS_MS, nowMs),
+      weekly: createWindowAcc(SEVEN_DAYS_MS, nowMs),
+    },
+  };
+  const byModel7d = new Map();
+  const cutoffMs = Math.min(poolAccs.gemini.weekly.startMs, poolAccs.claude_gpt.weekly.startMs);
+  const scannedConversations = scanAntigravityTranscripts(
+    getAntigravityBrainRoots(brainRoots), cutoffMs, nowMs + 60_000,
+    (tsMs, model, poolName, weighted, rawTokens) => {
+      const { fiveHour, weekly } = poolAccs[poolName];
+      if (tsMs >= fiveHour.startMs && tsMs < fiveHour.endMs) {
+        accumulateWindow(fiveHour, tsMs, weighted, rawTokens, nowMs);
+      }
+      if (tsMs >= weekly.startMs && tsMs < weekly.endMs) {
+        accumulateWindow(weekly, tsMs, weighted, rawTokens, nowMs);
+        const modelUsage = byModel7d.get(model) || { model, pool: poolName, calls: 0, weightedTokens: 0 };
+        modelUsage.calls++;
+        modelUsage.weightedTokens += weighted;
+        byModel7d.set(model, modelUsage);
+      }
+    }
+  );
 
   const safePlan = isValidPlan(st.antigravityPlan) ? st.antigravityPlan : "pro";
   const planDef = PLAN_BASELINES[safePlan];
@@ -618,31 +738,29 @@ export function readAntigravityUsage({ brainRoots = null, state = null, nowMs = 
   const hitFresh = Boolean(recentHitMs && nowMs - recentHitMs < 45 * 60 * 1000);
   const hitPool = st.lastRateLimitPool || "gemini";
 
-  const getPoolBudgets = (poolName) => {
-    const cal = st.poolCalibrations?.[poolName] || {};
-    const legacy5h = poolName === "gemini" ? st.autoCalibratedBudget5h : null;
-    const legacy7d = poolName === "gemini" ? st.autoCalibratedBudget7d : null;
-    const budget5h =
-      (poolName === "gemini" ? st.customBudget5h : null) || cal.budget5h || legacy5h || planDef.budget5h;
-    const budget7d =
-      (poolName === "gemini" ? st.customBudget7d : null) || cal.budget7d || legacy7d || planDef.budget7d;
-    return { budget5h, budget7d };
-  };
-
-  const geminiBudgets = getPoolBudgets("gemini");
-  const claudeGptBudgets = getPoolBudgets("claude_gpt");
-
   const geminiInCooldown = hitFresh && hitPool === "gemini";
   const claudeGptInCooldown = hitFresh && hitPool === "claude_gpt";
+  const geminiCal = st.poolCalibrations?.gemini;
+  const claudeGptCal = st.poolCalibrations?.claude_gpt;
+  const budgetGemini5h = st.customBudget5h || anchor?.win5h?.inferredBudget ||
+    geminiCal?.budget5h || st.autoCalibratedBudget5h || planDef.budget5h;
+  const budgetGemini7d = st.customBudget7d || anchor?.win7d?.inferredBudget ||
+    geminiCal?.budget7d || st.autoCalibratedBudget7d || planDef.budget7d;
 
   const pools = {
-    gemini: finalizePoolUsage(poolAccs.gemini, { ...geminiBudgets, inCooldown: geminiInCooldown, nowMs }),
-    claude_gpt: finalizePoolUsage(poolAccs.claude_gpt, {
-      ...claudeGptBudgets,
-      inCooldown: claudeGptInCooldown,
-      nowMs,
-    }),
+    gemini: {
+      window5h: finalizeWindowUsage(poolAccs.gemini.fiveHour, budgetGemini5h, nowMs, geminiInCooldown),
+      window7d: finalizeWindowUsage(poolAccs.gemini.weekly, budgetGemini7d, nowMs),
+    },
+    claude_gpt: {
+      window5h: finalizeWindowUsage(poolAccs.claude_gpt.fiveHour,
+        claudeGptCal?.budget5h || planDef.budget5h, nowMs, claudeGptInCooldown),
+      window7d: finalizeWindowUsage(poolAccs.claude_gpt.weekly,
+        claudeGptCal?.budget7d || planDef.budget7d, nowMs),
+    },
   };
+  const hasUsageSync = pools.gemini.window5h.anchored || pools.gemini.window7d.anchored ||
+    anchor?.win5h?.inferredBudget || anchor?.win7d?.inferredBudget;
 
   const hasGeminiCal = Boolean(
     st.poolCalibrations?.gemini?.budget5h ||
@@ -661,9 +779,11 @@ export function readAntigravityUsage({ brainRoots = null, state = null, nowMs = 
     primaryPool: "gemini",
     calibrationSource: st.customBudget5h || st.customBudget7d
       ? "custom"
-      : hasGeminiCal
-        ? "auto-calibrated"
-        : "plan-default",
+      : hasUsageSync
+        ? "usage-synced"
+        : hasGeminiCal
+          ? "auto-calibrated"
+          : "plan-default",
     scannedConversations,
     inRecentCooldown: geminiInCooldown,
     lastRateLimitHitAt: st.lastRateLimitHitAt,
@@ -973,7 +1093,10 @@ export function formatSnapshotSummaryText(snap) {
 
   const cgCalls7d = ag.pools?.claude_gpt?.window7d?.calls || 0;
   const cgNote = cgCalls7d > 0 ? ` [Claude/GPT shared pool tracked separately: ${cgCalls7d} calls/7d]` : "";
-  const agPart = `Antigravity Gemini pool (${ag.planLabel}, ${ag.calibrationSource}): 5h ~${ag.window5h.remainingPercent}% left (${ag.window5h.calls} calls) | 7d ~${ag.window7d.remainingPercent}% left (${ag.window7d.calls} calls)${cgNote}`;
+  const formatAgWindow = (win) => win.anchored
+    ? `${win.remainingPercent}% left (resets in ${win.hoursUntilNextRelease}h)`
+    : `~${win.remainingPercent}% left (${win.calls} calls)`;
+  const agPart = `Antigravity Gemini pool (${ag.planLabel}, ${ag.calibrationSource}): 5h ${formatAgWindow(ag.window5h)} | 7d ${formatAgWindow(ag.window7d)}${cgNote}`;
 
   return [
     `Mode: ${snap.mode} | Effective strategy: ${rec.effectiveStrategy} (thinDispatch=${rec.thinDispatch})`,

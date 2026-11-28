@@ -15,9 +15,12 @@ import {
   formatSnapshotSummaryText,
   getDashboardSnapshot,
   isValidPlan,
+  parseDurationHours,
   resetCalibrationState,
   saveModeState,
   setMode,
+  syncAntigravityUsageAnchor,
+  validateUsageAnchorParams,
 } from "./quota_engine.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -103,8 +106,8 @@ export function getToolDefinitions() {
     },
     {
       name: "update_quota_settings",
-      title: "Update Antigravity Plan Baseline",
-      description: "Update Antigravity plan baseline or reset auto-calibration from the UI panel.",
+      title: "Update Antigravity Quota Settings",
+      description: "Update the plan baseline, reset calibration, or align the Gemini pool with official Usage.",
       inputSchema: {
         type: "object",
         properties: {
@@ -114,6 +117,16 @@ export function getToolDefinitions() {
           },
           resetCalibration: {
             type: "boolean",
+          },
+          syncUsage: {
+            type: "object",
+            properties: {
+              rem5hPercent: { type: "number" },
+              reset5h: { type: ["number", "string"] },
+              rem7dPercent: { type: "number" },
+              reset7d: { type: ["number", "string"] },
+            },
+            additionalProperties: false,
           },
         },
         additionalProperties: false,
@@ -317,14 +330,44 @@ export function createRequestHandler(options = {}) {
             };
           }
 
+          let syncParams;
+          if (Object.hasOwn(safeArgs, "syncUsage")) {
+            const usage = safeArgs.syncUsage;
+            let error;
+            if (!usage || typeof usage !== "object" || Array.isArray(usage)) {
+              error = "Invalid syncUsage: must be an object.";
+            } else {
+              syncParams = {};
+              for (const [key, value] of Object.entries(usage)) {
+                if (key === "rem5hPercent" || key === "rem7dPercent") {
+                  syncParams[key] = value;
+                } else if (key === "reset5h" || key === "reset7d") {
+                  syncParams[`${key}Hours`] = parseDurationHours(value);
+                } else {
+                  error = `Unknown syncUsage field '${key}'.`;
+                  break;
+                }
+              }
+              error ||= validateUsageAnchorParams(syncParams);
+            }
+            if (error) {
+              return { jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: error }] } };
+            }
+          }
+
           if (safeArgs.antigravityPlan !== undefined) {
             saveModeState({ antigravityPlan: safeArgs.antigravityPlan }, dataDir);
           }
           if (safeArgs.resetCalibration === true) {
             resetCalibrationState(dataDir);
           }
+          const snapOptions = snapshotOpts();
+          if (syncParams) {
+            snapOptions.nowMs = Date.now();
+            syncAntigravityUsageAnchor(syncParams, snapOptions);
+          }
 
-          const snap = getDashboardSnapshot(snapshotOpts());
+          const snap = getDashboardSnapshot(snapOptions);
           return {
             jsonrpc: "2.0",
             id,

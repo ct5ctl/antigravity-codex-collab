@@ -15,10 +15,16 @@ import {
   modeFilePath,
   normalizeCodexSnapshot,
   parseCodexRateLimitFromText,
+  parseDurationHours,
+  PLAN_BASELINES,
   readAntigravityUsage,
   readCodexQuota,
   recordRateLimitEvent,
+  resetCalibrationState,
+  saveCalibrationState,
+  saveModeState,
   setMode,
+  syncAntigravityUsageAnchor,
 } from "../mcp/quota_engine.mjs";
 import { DASHBOARD_URI, SUPPORTED_PROTOCOL_VERSIONS, createRequestHandler } from "../mcp/server.mjs";
 
@@ -379,27 +385,32 @@ test("Stop hook returns explicit allow decision and auto-calibrates on quota err
     const dataDir = path.join(tmp, "data");
     const hookScript = path.join(REPO_ROOT, "hooks", "track_limit.mjs");
 
-    const outNormal = JSON.parse(
-      execFileSync(process.execPath, [hookScript], {
-        input: JSON.stringify({ terminationReason: "NO_TOOL_CALL", error: "" }),
-        env: { ...process.env, PLUGIN_DATA: dataDir },
-        encoding: "utf8",
-      })
-    );
+    const inputFile = path.join(tmp, "hook-input.json");
+    const outputFile = path.join(tmp, "hook-output.json");
+    const runHook = (input) => {
+      fs.writeFileSync(inputFile, JSON.stringify(input), "utf8");
+      const stdin = fs.openSync(inputFile, "r");
+      const stdout = fs.openSync(outputFile, "w");
+      try {
+        execFileSync(process.execPath, [hookScript], {
+          env: { ...process.env, PLUGIN_DATA: dataDir },
+          stdio: [stdin, stdout, "inherit"],
+        });
+      } finally {
+        fs.closeSync(stdin);
+        fs.closeSync(stdout);
+      }
+      return JSON.parse(fs.readFileSync(outputFile, "utf8"));
+    };
+    const outNormal = runHook({ terminationReason: "NO_TOOL_CALL", error: "" });
     assert.equal(outNormal.decision, "allow");
     assert.equal(loadState(dataDir).lastRateLimitHitAt, null);
 
-    const outLimit = JSON.parse(
-      execFileSync(process.execPath, [hookScript], {
-        input: JSON.stringify({
-          terminationReason: "ERROR",
-          error: "HTTP 429 RESOURCE_EXHAUSTED: weekly quota limit reached",
-          modelName: "gemini-4-neon-high",
-        }),
-        env: { ...process.env, PLUGIN_DATA: dataDir },
-        encoding: "utf8",
-      })
-    );
+    const outLimit = runHook({
+      terminationReason: "ERROR",
+      error: "HTTP 429 RESOURCE_EXHAUSTED: weekly quota limit reached",
+      modelName: "gemini-4-neon-high",
+    });
     assert.equal(outLimit.decision, "allow");
     assert.ok(loadState(dataDir).lastRateLimitHitAt);
   } finally {
@@ -407,7 +418,7 @@ test("Stop hook returns explicit allow decision and auto-calibrates on quota err
   }
 });
 
-test("UI saveSettings reads dropdown BEFORE render and clears busy BEFORE final render", () => {
+test("UI settings actions read inputs before render and clear busy before final render", () => {
   const src = fs.readFileSync(path.join(REPO_ROOT, "ui-src", "app.mjs"), "utf8");
 
   const saveStart = src.indexOf("async function saveSettings");
@@ -417,8 +428,14 @@ test("UI saveSettings reads dropdown BEFORE render and clears busy BEFORE final 
   const firstRenderIdx = saveBlock.indexOf("if (currentSnapshot) render(");
   assert.ok(readPlanIdx >= 0 && firstRenderIdx > readPlanIdx, "saveSettings must read plan-select BEFORE render()");
 
-  for (const fnName of ["refreshSnapshot", "saveSettings"]) {
+  const syncStart = src.indexOf("async function syncUsage");
+  const syncBlock = src.slice(syncStart, src.indexOf("\nfunction wireStaticControls", syncStart));
+  const readResetIdx = syncBlock.indexOf("const reset = resetInput.value.trim();");
+  assert.ok(readResetIdx >= 0 && syncBlock.indexOf("if (currentSnapshot) render(") > readResetIdx);
+
+  for (const fnName of ["refreshSnapshot", "saveSettings", "syncUsage"]) {
     const start = src.indexOf(`async function ${fnName}`);
+    assert.ok(start >= 0, `${fnName} must exist`);
     const nextFn = src.indexOf("\nasync function ", start + 1);
     const nextPlainFn = src.indexOf("\nfunction ", start + 1);
     const candidates = [nextFn, nextPlainFn].filter((i) => i > start);
@@ -447,11 +464,203 @@ test("Bundled ui/dashboard.html has valid, uncorrupted inline module JS (no Stri
   try {
     const scriptFile = path.join(tmp, "bundle.mjs");
     fs.writeFileSync(scriptFile, match[1], "utf8");
-    execFileSync(process.execPath, ["--check", scriptFile], { encoding: "utf8" });
+    execFileSync(process.execPath, ["--check", scriptFile], { stdio: "inherit" });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 
   const buildSrc = fs.readFileSync(path.join(REPO_ROOT, "ui-src", "build.mjs"), "utf8");
   assert.ok(buildSrc.includes("() => js"), "build.mjs must use a callback replacer to avoid $-pattern corruption");
+});
+
+test("parseDurationHours accepts positive numeric hours and compound durations", () => {
+  for (const [input, expected] of [
+    ["3h 29m", 3 + 29 / 60], ["6d 5h", 149], ["45m", 0.75],
+    [" 2D 3 h 15 M ", 51.25], ["3.5", 3.5], ["3.5h", 3.5], [5, 5],
+  ]) {
+    assert.equal(parseDurationHours(input), expected);
+  }
+  for (const input of [
+    "", "   ", "3h later", "2h 1h", "1m 2d", "-1h", "0m", "0x10", "Infinity",
+    0, -1, NaN, Infinity, null, undefined, true, {},
+  ]) {
+    assert.equal(parseDurationHours(input), null, String(input));
+  }
+  assert.deepEqual(Object.values(PLAN_BASELINES).map(({ budget5h, budget7d }) => [budget5h, budget7d]), [
+    [3_000_000, 12_000_000], [13_000_000, 50_000_000], [55_000_000, 220_000_000],
+  ]);
+});
+
+function usageFixture(t) {
+  const tmp = mkTmpDir();
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const dataDir = path.join(tmp, "data");
+  const brainDir = path.join(tmp, "brain");
+  const logDir = path.join(brainDir, "conv", ".system_generated", "logs");
+  fs.mkdirSync(logDir, { recursive: true });
+  return {
+    dataDir,
+    brainRoots: [brainDir],
+    codexSessionsDir: path.join(tmp, "sessions"),
+    includeWsl: false,
+    append(ts, inputTokens, model = "gemini") {
+      fs.appendFileSync(path.join(logDir, "transcript.jsonl"), JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(ts).toISOString(),
+        model,
+        input_tokens: inputTokens,
+      }) + "\n");
+    },
+  };
+}
+
+test("official Usage anchors align exact percentages, track live burn, and survive window rollover", (t) => {
+  const opts = usageFixture(t);
+  const { dataDir, append } = opts;
+  const nowMs = Date.now();
+  const hour = 3600_000;
+  const reset5hHours = 3 + 29 / 60;
+  const reset7dHours = 149;
+  const reset5hMs = nowMs + reset5hHours * hour;
+  const reset7dMs = nowMs + reset7dHours * hour;
+  const read = (time) => readAntigravityUsage({ ...opts, state: loadState(dataDir), nowMs: time });
+
+  append(nowMs - 20 * hour, 9_000_000); // outside both official windows
+  append(nowMs - 4 * hour, 8_500_000); // only in the official weekly window
+  append(nowMs - hour, 6_000_000);
+  append(nowMs, 500_000, "claude");
+  append(nowMs + 30_000, 1_250_000);
+  const state = syncAntigravityUsageAnchor(
+    { rem5hPercent: 52, reset5hHours, rem7dPercent: 50, reset7dHours },
+    { ...opts, nowMs }
+  );
+  assert.deepEqual(state.usageAnchor, {
+    pool: "gemini",
+    syncedAtMs: nowMs,
+    win5h: { remainingPercent: 52, resetsAtMs: reset5hMs, weightedAtSync: 6_000_000, inferredBudget: 12_500_000 },
+    win7d: { remainingPercent: 50, resetsAtMs: reset7dMs, weightedAtSync: 14_500_000, inferredBudget: 29_000_000 },
+  });
+  assert.equal(fs.existsSync(calibrationFilePath(dataDir)), false);
+
+  const synced = read(nowMs);
+  const { window5h: w5, window7d: w7 } = synced;
+  assert.equal(synced.calibrationSource, "usage-synced");
+  assert.deepEqual([w5.remainingPercent, w7.remainingPercent], [52, 50]);
+  assert.deepEqual([w5.calls, w7.calls], [2, 3]); // tolerate up to 60s of transcript clock skew
+  assert.deepEqual([w5.weightedTokens, w7.weightedTokens], [7_250_000, 15_750_000]);
+  assert.deepEqual([w5.rawTokens, w7.rawTokens], [7_250_000, 15_750_000]);
+  assert.equal(synced.pools.claude_gpt.window5h.calls, 1);
+  assert.equal(w5.resetsAt, new Date(reset5hMs).toISOString());
+  assert.equal(w5.hoursUntilNextRelease, 3.48);
+  assert.equal(w7.hoursUntilNextRelease, 149);
+  assert.equal(w5.anchored && w7.anchored, true);
+  const codex = {
+    available: true,
+    primary: { usedPercent: 20, remainingPercent: 80 },
+    secondary: { usedPercent: 50, remainingPercent: 50, hoursUntilReset: 150 },
+  };
+  const routing = computeRoutingRecommendation("quota-auto", codex, synced);
+  assert.equal(routing.antigravityHeadroomPerHour, 0.34);
+  assert.equal(routing.effectiveStrategy, "balanced");
+
+  const live = read(nowMs + 30_000);
+  assert.equal(live.window5h.remainingPercent, 42);
+  assert.equal(live.window7d.remainingPercent, 45.7);
+  syncAntigravityUsageAnchor({ rem5hPercent: 42, reset5hHours: (reset5hMs - nowMs - 30_000) / hour },
+    { ...opts, nowMs: nowMs + 30_000 });
+  assert.deepEqual(loadState(dataDir).usageAnchor.win7d, state.usageAnchor.win7d);
+  assert.equal(read(nowMs + 30_000).window7d.remainingPercent, 45.7);
+  append(nowMs + 60_000, 1_250_000);
+  assert.equal(read(nowMs + 60_000).window5h.remainingPercent, 32);
+  assert.equal(read(nowMs + 60_000).window7d.remainingPercent, 41.4);
+
+  append(reset5hMs, 1_250_000);
+  assert.equal(read(reset5hMs - 30_000).window5h.weightedTokens, 8_500_000);
+  const rolled5 = read(reset5hMs).window5h;
+  assert.equal(rolled5.anchored, false);
+  assert.equal(rolled5.resetsAt, null);
+  assert.equal(rolled5.budgetWeightedTokens, 12_500_000);
+  assert.equal(rolled5.weightedTokens, 1_250_000);
+  assert.equal(rolled5.remainingPercent, 90);
+  assert.equal(read(reset5hMs + 6 * hour).window5h.calls, 0);
+
+  const rolled7 = read(reset7dMs);
+  assert.equal(rolled7.window7d.remainingPercent, 100);
+  assert.equal(rolled7.window7d.weightedTokens, 0);
+  assert.equal(rolled7.window7d.budgetWeightedTokens, 29_000_000);
+  assert.equal(rolled7.window7d.anchored, false);
+  assert.equal(rolled7.calibrationSource, "usage-synced");
+  assert.equal(read(reset7dMs + 169 * hour).window7d.budgetWeightedTokens, 29_000_000);
+
+  const modeBeforeHook = fs.readFileSync(modeFilePath(dataDir), "utf8");
+  recordRateLimitEvent({ nowMs: reset5hMs, errorMessage: "5h limit" }, opts);
+  assert.equal(fs.readFileSync(modeFilePath(dataDir), "utf8"), modeBeforeHook);
+  assert.equal(Object.hasOwn(JSON.parse(fs.readFileSync(calibrationFilePath(dataDir), "utf8")), "usageAnchor"), false);
+  resetCalibrationState(dataDir);
+  assert.equal(loadState(dataDir).usageAnchor, null);
+  assert.equal(read(nowMs).calibrationSource, "plan-default");
+});
+
+test("official Usage clamps inferred ceilings and respects custom and Stop-hook budgets", (t) => {
+  const opts = usageFixture(t);
+  const { dataDir, append } = opts;
+  const nowMs = Date.now();
+  const read = () => getDashboardSnapshot({ ...opts, nowMs }).antigravity;
+  append(nowMs - 60_000, 1_000_000);
+  append(nowMs - 6 * 3600_000, 30_000_000);
+  saveCalibrationState({ poolCalibrations: { gemini: { budget5h: 8_000_000, budget7d: 40_000_000 } } }, dataDir);
+
+  const synced = syncAntigravityUsageAnchor(
+    { rem5hPercent: 0, reset5hHours: 4, rem7dPercent: 90, reset7dHours: 160 }, { ...opts, nowMs }
+  );
+  assert.equal(synced.usageAnchor.win5h.inferredBudget, 3_250_000);
+  assert.equal(synced.usageAnchor.win7d.inferredBudget, 250_000_000);
+  assert.equal(read().window5h.budgetWeightedTokens, 3_250_000);
+
+  saveModeState({ customBudget5h: 10_000_000 }, dataDir);
+  assert.equal(read().calibrationSource, "custom");
+  assert.equal(read().window5h.budgetWeightedTokens, 10_000_000);
+  assert.equal(read().window7d.budgetWeightedTokens, 250_000_000);
+  saveModeState({ customBudget5h: null }, dataDir);
+
+  syncAntigravityUsageAnchor({ rem7dPercent: 95.125, reset7dHours: 160 }, { ...opts, nowMs });
+  assert.deepEqual(loadState(dataDir).usageAnchor.win5h, synced.usageAnchor.win5h);
+  assert.equal(loadState(dataDir).usageAnchor.win7d.inferredBudget, null);
+  assert.equal(read().window7d.remainingPercent, 95.125);
+  assert.equal(read().window7d.budgetWeightedTokens, 40_000_000);
+});
+
+test("MCP quota settings validates Usage pairs before applying settings or resetting calibration", (t) => {
+  const opts = usageFixture(t);
+  const handler = createRequestHandler(opts);
+  const call = (args) => handler({
+    jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "update_quota_settings", arguments: args },
+  }).result;
+  const pair5h = { rem5hPercent: 52, reset5h: "3h 29m" };
+  const pair7d = { rem7dPercent: 50, reset7d: "6d 5h" };
+
+  for (const syncUsage of [
+    null, [], false, "3h", {}, { rem5hPercent: 52 }, { reset7d: "6d" },
+    { ...pair5h, rem7dPercent: 50 }, { ...pair7d, reset5h: "2h" },
+    ...[-1, 101, "52", NaN, Infinity].map((rem5hPercent) => ({ ...pair5h, rem5hPercent })),
+    { ...pair7d, rem7dPercent: -1 },
+    ...["bogus", "5h 1m", 0, Infinity, null, true].map((reset5h) => ({ ...pair5h, reset5h })),
+    { ...pair7d, reset7d: "7d 1m" }, { ...pair5h, unknown: 1 },
+  ]) {
+    const result = call({ antigravityPlan: "ultra", resetCalibration: true, syncUsage });
+    assert.equal(result.isError, true, JSON.stringify(syncUsage));
+    assert.equal(result.content[0].type, "text");
+  }
+  assert.equal(fs.existsSync(modeFilePath(opts.dataDir)), false);
+  assert.equal(fs.existsSync(calibrationFilePath(opts.dataDir)), false);
+
+  const valid = call({ syncUsage: { ...pair5h, ...pair7d } }).structuredContent;
+  assert.equal(valid.antigravity.window5h.remainingPercent, 52);
+  assert.equal(valid.antigravity.window7d.remainingPercent, 50);
+  const adjusted = call({ antigravityPlan: "free", resetCalibration: true, syncUsage: pair7d }).structuredContent;
+  assert.equal(adjusted.antigravity.plan, "free");
+  assert.equal(adjusted.antigravity.window7d.anchored, true);
+  assert.equal(adjusted.antigravity.window5h.anchored, false);
+  assert.equal(loadState(opts.dataDir).usageAnchor.win5h, null);
 });

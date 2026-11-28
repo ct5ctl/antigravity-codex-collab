@@ -148,12 +148,11 @@ function render(snap) {
 
   // Antigravity card
   const ag = snap.antigravity || {};
-  const calLabel =
-    ag.calibrationSource === "auto-calibrated"
-      ? "自动校准"
-      : ag.calibrationSource === "custom"
-        ? "自定义"
-        : "套餐基准";
+  const calLabel = {
+    "usage-synced": "官方已对齐",
+    "auto-calibrated": "自动校准",
+    custom: "自定义",
+  }[ag.calibrationSource] || "套餐基准";
   el("ag-meta").textContent = `${ag.planLabel || "Pro"} · ${calLabel}`;
 
   const w5 = ag.window5h || {};
@@ -171,16 +170,20 @@ function render(snap) {
 
   el("ag-body").innerHTML = `
     ${renderBarRow(
-      "Gemini 池 5h 滚动估算",
+      w5.anchored ? "Gemini 池 5h 窗口" : "Gemini 池 5h 滚动估算",
       w5.usedPercent ?? 0,
-      `剩 ~${w5.remainingPercent ?? 100}%`,
-      w5.calls ? `${w5.calls}次 · ${formatTokens(w5.weightedTokens)}加权 · ${formatHours(w5.hoursUntilNextRelease)}起释放` : "近5h无消耗"
+      `剩 ${w5.anchored ? "" : "~"}${w5.remainingPercent ?? 100}%`,
+      w5.anchored
+        ? `${formatHours(w5.hoursUntilNextRelease)}后刷新`
+        : w5.calls ? `${w5.calls}次 · ${formatTokens(w5.weightedTokens)}加权 · ${formatHours(w5.hoursUntilNextRelease)}起释放` : "近5h无消耗"
     )}
     ${renderBarRow(
-      "Gemini 池 7d 周负载估算",
+      w7.anchored ? "Gemini 池 7d 周额度" : "Gemini 池 7d 周负载估算",
       w7.usedPercent ?? 0,
-      `剩 ~${w7.remainingPercent ?? 100}%`,
-      w7.calls ? `${w7.calls}次 · ${formatTokens(w7.weightedTokens)} / ${formatTokens(w7.budgetWeightedTokens)}` : "近7d无消耗"
+      `剩 ${w7.anchored ? "" : "~"}${w7.remainingPercent ?? 100}%`,
+      w7.anchored
+        ? `${formatHours(w7.hoursUntilNextRelease)}后刷新`
+        : w7.calls ? `${w7.calls}次 · ${formatTokens(w7.weightedTokens)} / ${formatTokens(w7.budgetWeightedTokens)}` : "近7d无消耗"
     )}
     ${ag.inRecentCooldown ? '<div class="warn-line">⚠ 刚检测到 Gemini 池限流，已自动拉高保护权重</div>' : ""}
     ${topModels ? `<div class="chips">${topModels}</div>` : ""}
@@ -307,6 +310,60 @@ async function saveSettings(resetCalibration = false) {
   }
 }
 
+async function syncUsage() {
+  if (busy) return;
+  const usage = {};
+  const inputs = [];
+  for (const window of ["5h", "7d"]) {
+    const remainingInput = el(`sync-rem-${window}`);
+    const resetInput = el(`sync-reset-${window}`);
+    inputs.push(remainingInput, resetInput);
+    const remaining = remainingInput.value.trim();
+    const reset = resetInput.value.trim();
+    if (remainingInput.validity.badInput || (remaining && !remainingInput.validity.valid)) {
+      showToast(`${window} 剩余百分比须在 0 至 100 之间`);
+      return;
+    }
+    if (Boolean(remaining) !== Boolean(reset)) {
+      showToast(`请同时填写 ${window} 的剩余百分比和距刷新时间`);
+      return;
+    }
+    if (remaining) {
+      usage[`rem${window}Percent`] = Number(remaining);
+      usage[`reset${window}`] = reset;
+    }
+  }
+  if (Object.keys(usage).length === 0) {
+    showToast("请至少填写一个窗口");
+    return;
+  }
+
+  const controls = [...inputs, el("sync-usage-btn")];
+  busy = true;
+  for (const control of controls) control.disabled = true;
+  if (currentSnapshot) render(currentSnapshot);
+  let nextSnap = currentSnapshot;
+  try {
+    const res = await app.callServerTool({
+      name: "update_quota_settings",
+      arguments: { syncUsage: usage },
+    });
+    if (res?.isError || !res?.structuredContent) {
+      showToast(`对齐失败：${res?.content?.[0]?.text || "未返回额度状态"}`);
+      return;
+    }
+    nextSnap = res.structuredContent;
+    for (const input of inputs) input.value = "";
+    showToast("已对齐官方 Usage");
+  } catch (err) {
+    showToast(`对齐失败：${err?.message || err}`);
+  } finally {
+    busy = false;
+    for (const control of controls) control.disabled = false;
+    if (nextSnap) render(nextSnap);
+  }
+}
+
 function wireStaticControls() {
   el("refresh-btn").addEventListener("click", refreshSnapshot);
   el("settings-btn").addEventListener("click", () => {
@@ -314,6 +371,7 @@ function wireStaticControls() {
     el("settings-drawer").classList.toggle("open", settingsOpen);
   });
   el("plan-select").addEventListener("change", () => saveSettings(false));
+  el("sync-usage-btn").addEventListener("click", syncUsage);
   el("reset-cal-btn").addEventListener("click", () => saveSettings(true));
 }
 
