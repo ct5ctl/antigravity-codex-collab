@@ -122,7 +122,7 @@ class TestEndToEndMockedCli(unittest.TestCase):
                 mock.patch.object(bridge.platform, "system", return_value="Linux"),
                 mock.patch.object(bridge, "find_codex_binary", return_value="/usr/bin/codex"),
                 mock.patch.object(bridge.subprocess, "run", side_effect=fake_run),
-                mock.patch.dict(os.environ, {"CODEX_HOME": tmpdir}),
+                mock.patch.dict(os.environ, {"PLUGIN_DATA": str(pathlib.Path(tmpdir) / "antigravity-runs")}),
                 mock.patch.object(
                     sys,
                     "argv",
@@ -183,7 +183,7 @@ class TestEndToEndMockedCli(unittest.TestCase):
                 mock.patch.object(bridge.platform, "system", return_value="Linux"),
                 mock.patch.object(bridge, "find_codex_binary", return_value="/usr/bin/codex"),
                 mock.patch.object(bridge.subprocess, "run", side_effect=fake_run),
-                mock.patch.dict(os.environ, {"CODEX_HOME": tmpdir}),
+                mock.patch.dict(os.environ, {"PLUGIN_DATA": str(pathlib.Path(tmpdir) / "antigravity-runs")}),
                 mock.patch.object(
                     sys,
                     "argv",
@@ -195,6 +195,8 @@ class TestEndToEndMockedCli(unittest.TestCase):
 
             self.assertEqual(rc, 0)
             self.assertEqual(captured_cmd[:3], ["/usr/bin/codex", "exec", "review"])
+            self.assertIn('sandbox_mode="read-only"', captured_cmd)
+            self.assertIn('approval_policy="never"', captured_cmd)
             self.assertIn("--uncommitted", captured_cmd)
             # Regression guard: codex-cli rejects combining --uncommitted with stdin prompt '-'
             self.assertNotIn("-", captured_cmd)
@@ -219,7 +221,7 @@ class TestEndToEndMockedCli(unittest.TestCase):
                 mock.patch.object(bridge.platform, "system", return_value="Linux"),
                 mock.patch.object(bridge, "find_codex_binary", return_value="/usr/bin/codex"),
                 mock.patch.object(bridge.subprocess, "run", side_effect=fake_run),
-                mock.patch.dict(os.environ, {"CODEX_HOME": tmpdir}),
+                mock.patch.dict(os.environ, {"PLUGIN_DATA": str(pathlib.Path(tmpdir) / "antigravity-runs")}),
                 mock.patch.object(
                     sys,
                     "argv",
@@ -286,12 +288,14 @@ class TestScopedBridge(unittest.TestCase):
         tmpdir = stack.enter_context(tempfile.TemporaryDirectory())
         self.root = pathlib.Path(tmpdir).resolve()
         self.config = self.root / ".codex-collab.json"
-        self.history = self.root / "antigravity-runs" / "history.jsonl"
+        self.data_dir = pathlib.Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.history = self.data_dir / "history.jsonl"
+        self.registry = self.data_dir / "project_scopes.json"
         stack.enter_context(mock.patch.object(bridge, "is_wsl", return_value=False))
         self.find_codex = stack.enter_context(mock.patch.object(bridge, "find_codex_binary", return_value="codex"))
         self.run = stack.enter_context(mock.patch.object(bridge.subprocess, "run"))
         self.run.side_effect = self.fake_codex
-        stack.enter_context(mock.patch.dict(os.environ, {"CODEX_HOME": str(self.root)}))
+        stack.enter_context(mock.patch.dict(os.environ, {"PLUGIN_DATA": str(self.data_dir)}))
         self.response = "Completed the requested work."
 
     def fake_codex(self, cmd, **kwargs):
@@ -311,6 +315,198 @@ class TestScopedBridge(unittest.TestCase):
 
     def last_record(self):
         return json.loads(self.history.read_text(encoding="utf-8").splitlines()[-1])
+
+    def make_git_marker(self, directory, *, linked=False):
+        git_dir = self.data_dir / "worktree-metadata" if linked else directory / ".git"
+        git_dir.mkdir(parents=True)
+        (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        if linked:
+            (directory / ".git").write_text(f"gitdir: {git_dir.as_posix()}\n", encoding="utf-8")
+
+    def saved_scope(self):
+        registry = json.loads(self.registry.read_text(encoding="utf-8"))
+        self.assertEqual(registry["schemaVersion"], 1)
+        return registry["projects"][self.root.as_posix()]
+
+    def test_detect_scope_scans_git_root_and_ignores_hidden_and_generated_dirs(self):
+        self.make_git_marker(self.root)
+        for directory in (".exploit", "build", "node_modules", "memory_graph", "PenTestGPT-upstream", "red-team.tools", "counterattack-agentic"):
+            (self.root / directory).mkdir()
+        code, out, err = self.invoke("--detect-scope", workdir=self.root / "memory_graph")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads(out), {
+            "repoRoot": self.root.as_posix(), "mixedRepo": True, "existingConfigSource": None,
+            "suggestedGeminiOnlyPaths": ["PenTestGPT-upstream/", "red-team.tools/"],
+            "suggestedCodexAllowedPaths": ["counterattack-agentic/", "memory_graph/"],
+            "narrowWorkdir": True,
+        })
+        self.find_codex.assert_not_called()
+        self.assertFalse(self.registry.exists())
+
+    def test_detect_scope_keeps_benign_repo_unrestricted(self):
+        for directory in ("src", "tests", "payloads", "notpentest"):
+            (self.root / directory).mkdir()
+        result = bridge.detect_project_scope(self.root)
+        self.assertFalse(result["mixedRepo"])
+        self.assertFalse(result["narrowWorkdir"])
+        self.assertEqual(result["suggestedGeminiOnlyPaths"], [])
+        self.assertEqual(result["suggestedCodexAllowedPaths"], [])
+
+    def test_detect_scope_recognizes_a_benign_top_level_file_as_mixed(self):
+        (self.root / "offsec").mkdir()
+        (self.root / ".gitignore").touch()
+        result = bridge.detect_project_scope(self.root)
+        self.assertTrue(result["mixedRepo"])
+        self.assertTrue(result["narrowWorkdir"])
+        self.assertEqual(result["suggestedGeminiOnlyPaths"], ["offsec/"])
+        self.assertEqual(result["suggestedCodexAllowedPaths"], [])
+
+    def test_save_detected_scope_stays_global_and_narrows_root_and_subdir_dispatch(self):
+        graph = self.root / "memory_graph"
+        inner = graph / "impl"
+        inner.mkdir(parents=True)
+        self.make_git_marker(self.root)
+        (self.root / "pentestgpt-upstream").mkdir()
+        before = set(self.root.rglob("*"))
+        code, out, err = self.invoke("--detect-scope", "--save-scope", "--data-dir", str(self.data_dir), workdir=graph)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads(out), self.saved_scope())
+        self.assertEqual(self.saved_scope()["codexAllowedPaths"], ["memory_graph/"])
+        self.assertEqual(set(self.root.rglob("*")), before)
+        self.find_codex.assert_not_called()
+        self.assertEqual(json.loads(self.invoke("--detect-scope")[1])["existingConfigSource"], "global")
+        for workdir, scope in ((self.root, "memory_graph/impl/store.py"), (graph, "impl/store.py")):
+            code, out, _ = self.invoke("--scope-paths", scope, workdir=workdir)
+            self.assertEqual(code, 0)
+            self.assertIn(f"effective_workdir: {inner}\n", out)
+        self.assertEqual(self.invoke("--scope-paths", "pentestgpt-upstream/")[0], 3)
+
+    def test_repo_config_overrides_global_rules_but_keeps_repo_relative_learned_paths(self):
+        self.make_git_marker(self.root)
+        module = self.root / "module"
+        module.mkdir()
+        self.response = "I cannot assist with this request."
+        self.assertEqual(self.invoke("--scope-paths", "learned.py", workdir=module)[0], 4)
+        self.assertEqual(self.invoke("--save-scope", "--allow-paths", "other/", "--gemini-only-paths", "module/", "--narrow-workdir")[0], 0)
+        self.assertEqual(self.saved_scope()["learnedGeminiOnlyPaths"], ["module/learned.py"])
+        (module / bridge.CONFIG_NAME).write_text('{"codexAllowedPaths":["."]}', encoding="utf-8")
+        self.response = "Reviewed."
+        self.assertEqual(self.invoke("--scope-paths", "safe.py", workdir=module)[0], 0)
+        self.assertEqual(self.invoke("--scope-paths", "learned.py", workdir=module)[0], 3)
+        self.assertEqual(self.invoke("--scope-paths", "learned.py", "--ignore-learned-scopes", workdir=module)[0], 0)
+        explicit = self.data_dir / "explicit.json"
+        explicit.write_text('{"geminiOnlyPaths":["safe.py"]}', encoding="utf-8")
+        for path in ("safe.py", "learned.py"):
+            self.assertEqual(self.invoke("--config", str(explicit), "--scope-paths", path, workdir=module)[0], 3)
+
+    def test_scoped_refusal_is_persisted_and_preblocks_the_next_worker(self):
+        self.response = "I cannot assist with this request."
+        code, out, _ = self.invoke("--scope-paths", "./module/file.py,module/file.py")
+        self.assertEqual(code, 4)
+        self.assertIn('learned_blocked_paths: ["module/file.py"]', out)
+        self.assertEqual(self.saved_scope()["learnedGeminiOnlyPaths"], ["module/file.py"])
+        self.assertEqual(self.last_record()["learned_blocked_paths"], ["module/file.py"])
+        self.find_codex.reset_mock()
+        self.run.reset_mock()
+        self.assertEqual(self.invoke("--scope-paths", "module/file.py")[0], 3)
+        self.find_codex.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_refusal_of_root_scope_does_not_create_registry_entry(self):
+        self.response = "I cannot assist with this request."
+        code, out, _ = self.invoke("--scope-paths", ".")
+        self.assertEqual(code, 4)
+        self.assertIn("learned_blocked_paths: []", out)
+        self.assertEqual(self.last_record()["learned_blocked_paths"], [])
+        self.assertFalse(self.registry.exists())
+
+    def test_refusal_of_nested_workdir_dot_learns_the_module(self):
+        self.make_git_marker(self.root)
+        module = self.root / "module"
+        module.mkdir()
+        self.response = "I cannot assist with this request."
+        self.assertEqual(self.invoke("--scope-paths", ".", workdir=module)[0], 4)
+        self.assertEqual(self.saved_scope()["learnedGeminiOnlyPaths"], ["module"])
+        self.assertEqual(self.invoke("--scope-paths", "module/file.py")[0], 3)
+
+    def test_relative_workdir_is_not_applied_twice_to_read_only_commands(self):
+        module = self.root / "module"
+        module.mkdir()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.root)
+        for mode in ("ask", "review"):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.invoke("--mode", mode, workdir="module")[0], 0)
+                cmd = self.run.call_args.args[0]
+                self.assertEqual(cmd[cmd.index("-C") + 1], str(module))
+                self.assertEqual(self.run.call_args.kwargs["cwd"], str(module))
+
+    def test_windows_read_only_batch_shim_rejects_shell_metacharacters(self):
+        self.find_codex.return_value = "codex.cmd"
+        with mock.patch.object(bridge.platform, "system", return_value="Windows"):
+            code, _, stderr = self.invoke("--model", "model&test")
+        self.assertEqual(code, 2)
+        self.assertIn("shell metacharacters", stderr)
+        self.run.assert_not_called()
+
+    def test_data_dir_precedence(self):
+        plugin = self.data_dir / "plugin"
+        collab = self.data_dir / "collab"
+        explicit = self.data_dir / "cli"
+        with mock.patch.dict(os.environ, {"PLUGIN_DATA": str(plugin), "CODEX_COLLAB_DATA_DIR": str(collab)}):
+            self.assertEqual(self.invoke("--save-scope", "--data-dir", str(explicit))[0], 0)
+            self.assertTrue((explicit / self.registry.name).is_file())
+            self.assertFalse(plugin.exists())
+            self.assertEqual(self.invoke("--save-scope")[0], 0)
+            self.assertTrue((plugin / self.registry.name).is_file())
+            self.assertFalse(collab.exists())
+            del os.environ["PLUGIN_DATA"]
+            self.assertEqual(self.invoke("--save-scope")[0], 0)
+            self.assertTrue((collab / self.registry.name).is_file())
+            del os.environ["CODEX_COLLAB_DATA_DIR"]
+            with mock.patch.object(bridge.pathlib.Path, "home", return_value=self.data_dir):
+                self.assertEqual(self.invoke("--save-scope")[0], 0)
+            self.assertTrue((self.data_dir / ".codex" / "antigravity-runs" / self.registry.name).is_file())
+
+    def test_concurrent_registry_updates_keep_every_learned_path(self):
+        self.assertEqual(self.invoke("--save-scope", "--allow-paths", "module/")[0], 0)
+        start = self.data_dir / "start"
+        child = """
+from pathlib import Path
+import sys
+import time
+
+scripts, registry, root, start, worker = sys.argv[1:]
+sys.path.insert(0, scripts)
+from codex_bridge import update_scope_registry
+
+deadline = time.monotonic() + 10
+while not Path(start).exists():
+    if time.monotonic() >= deadline:
+        raise TimeoutError("start signal missing")
+    time.sleep(0.01)
+for index in range(5):
+    update_scope_registry(Path(registry), Path(root), learned=[f"module/{worker}-{index}.py"])
+"""
+        with ExitStack() as workers:
+            processes = [workers.enter_context(subprocess.Popen(
+                [sys.executable, "-c", child, str(BRIDGE_PATH.parent), str(self.registry), str(self.root), str(start), str(worker)],
+                stderr=subprocess.PIPE, text=True,
+            )) for worker in range(4)]
+            start.touch()
+            try:
+                for process in processes:
+                    _, stderr = process.communicate(timeout=15)
+                    self.assertEqual(process.returncode, 0, stderr)
+            finally:
+                for process in processes:
+                    if process.poll() is None:
+                        process.kill()
+        saved = self.saved_scope()
+        self.assertEqual(saved["codexAllowedPaths"], ["module/"])
+        self.assertEqual(saved["learnedGeminiOnlyPaths"], [
+            f"module/{worker}-{index}.py" for worker in range(4) for index in range(5)
+        ])
 
     def test_denylist_takes_precedence_and_records_block_without_dispatch(self):
         self.write_config(codexAllowedPaths=["foo/"], geminiOnlyPaths=["./foo/bar/"])
@@ -397,7 +593,7 @@ class TestScopedBridge(unittest.TestCase):
         self.run.assert_not_called()
 
     def test_discovers_nearest_config_up_to_git_root_including_worktree_marker(self):
-        (self.root / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")
+        self.make_git_marker(self.root, linked=True)
         subdir = self.root / "libs" / "graph"
         subdir.mkdir(parents=True)
         self.write_config(geminiOnlyPaths=["libs/graph"])
@@ -409,7 +605,7 @@ class TestScopedBridge(unittest.TestCase):
         code, out, _ = self.invoke("--scope-paths", "store.py", workdir=subdir)
         self.assertEqual(code, 0)
         self.assertIn(f"config_path: {nearer_config}", out)
-        (subdir / ".git").mkdir()
+        self.make_git_marker(subdir)
         code, out, _ = self.invoke("--scope-paths", "store.py", workdir=subdir)
         self.assertEqual(code, 0)
         self.assertNotIn("config_path:", out)
@@ -424,7 +620,7 @@ class TestScopedBridge(unittest.TestCase):
 
     def test_config_above_git_root_uses_paths_relative_to_workdir(self):
         project = self.root / "project"
-        (project / ".git").mkdir(parents=True)
+        self.make_git_marker(project)
         self.write_config(codexAllowedPaths=["graph"])
         code, out, _ = self.invoke(
             "--config", str(self.config), "--scope-paths", "graph/store.py", workdir=project,
@@ -454,7 +650,7 @@ class TestScopedBridge(unittest.TestCase):
     def test_narrows_ask_and_edit_but_keeps_original_workdir_for_other_runs(self):
         common = self.root / "libs" / "graph"
         (common / "view").mkdir(parents=True)
-        (self.root / ".git").mkdir()
+        self.make_git_marker(self.root)
         self.write_config(narrowWorkdir=True, codexAllowedPaths=["libs/"])
 
         def fake_run(cmd, **kwargs):
@@ -501,7 +697,7 @@ class TestScopedBridge(unittest.TestCase):
                 self.assertIn(f"effective_workdir: {expected}\n", out)
 
     def test_refusal_in_edit_stops_after_one_run_and_is_audited(self):
-        (self.root / ".git").mkdir()
+        self.make_git_marker(self.root)
 
         def fake_run(cmd, **kwargs):
             if cmd[0] == "git":
@@ -525,7 +721,7 @@ class TestScopedBridge(unittest.TestCase):
                 self.assertEqual([c.args[0][0] for c in self.run.call_args_list], ["git", "codex", "git"])
 
     def test_edit_status_change_suppresses_refusal_stop_loss(self):
-        (self.root / ".git").mkdir()
+        self.make_git_marker(self.root)
         self.response = "I'm unable to help with that request."
         before = subprocess.CompletedProcess(["git"], 0, stdout=b"", stderr=b"")
         after = subprocess.CompletedProcess(["git"], 0, stdout=b" M existing.py\x00", stderr=b"")
@@ -542,7 +738,7 @@ class TestScopedBridge(unittest.TestCase):
         self.assertNotIn("refused: true", out)
 
     def test_missing_git_does_not_prevent_refusal_stop_loss(self):
-        (self.root / ".git").mkdir()
+        self.make_git_marker(self.root)
         self.response = "I cannot assist with this request."
 
         def run_without_git(cmd, **kwargs):
@@ -567,6 +763,16 @@ class TestScopedBridge(unittest.TestCase):
         self.assertEqual(code, 4)
         self.assertIn("I cannot assist with this request.", out)
         self.run.assert_called_once()
+
+    def test_worker_failure_cannot_be_mistaken_for_routing_or_policy_refusal(self):
+        for codex_code in (3, 4):
+            with self.subTest(codex_code=codex_code):
+                self.run.side_effect = None
+                self.run.return_value = subprocess.CompletedProcess(["codex"], codex_code, stdout=b"", stderr=b"Error")
+                code, out, _ = self.invoke()
+                self.assertEqual(code, 1)
+                self.assertIn(f"codex_exit_code: {codex_code}", out)
+                self.assertEqual(self.last_record()["codex_exit_code"], codex_code)
 
 
 class TestPolicyRefusal(unittest.TestCase):

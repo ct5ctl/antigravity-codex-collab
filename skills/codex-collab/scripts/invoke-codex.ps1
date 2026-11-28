@@ -32,7 +32,21 @@ param(
 
     [string[]]$ScopePaths = @(),
 
-    [string]$Config = ""
+    [string]$Config = "",
+
+    [switch]$DetectScope,
+
+    [switch]$SaveScope,
+
+    [string]$DataDir = "",
+
+    [string[]]$AllowPaths = @(),
+
+    [string[]]$GeminiOnlyPaths = @(),
+
+    [switch]$NarrowWorkdir,
+
+    [switch]$IgnoreLearnedScopes
 )
 
 $ErrorActionPreference = "Stop"
@@ -71,14 +85,19 @@ try {
 
     if ($Preset) { $bridgeArgs += @("--preset", $Preset) }
 
+    if (-not $NativeWindows -and -not $DataDir) {
+        $DataDir = if ($env:PLUGIN_DATA) { $env:PLUGIN_DATA } else { $env:CODEX_COLLAB_DATA_DIR }
+    }
     if ($NativeWindows) {
         $bridgeArgs += @("--workdir", $resolvedWorkdir)
         if ($resolvedPromptFile) { $bridgeArgs += @("--prompt-file", $resolvedPromptFile) }
         if ($Config) { $bridgeArgs += @("--config", $Config) }
+        if ($DataDir) { $bridgeArgs += @("--data-dir", $DataDir) }
     } else {
         $bridgeArgs += @("--workdir", ($resolvedWorkdir -replace '\\', '/'))
         if ($resolvedPromptFile) { $bridgeArgs += @("--prompt-file", ($resolvedPromptFile -replace '\\', '/')) }
         if ($Config) { $bridgeArgs += @("--config", ($Config -replace '\\', '/')) }
+        if ($DataDir) { $bridgeArgs += @("--data-dir", ($DataDir -replace '\\', '/')) }
     }
     foreach ($scopePath in $ScopePaths) {
         $bridgeArgs += "--scope-paths=$($scopePath -replace '\\', '/')"
@@ -91,6 +110,14 @@ try {
     if ($Uncommitted) { $bridgeArgs += @("--uncommitted") }
     if ($Base) { $bridgeArgs += @("--base", $Base) }
     if ($Commit) { $bridgeArgs += @("--commit", $Commit) }
+    if ($DetectScope) { $bridgeArgs += "--detect-scope" }
+    if ($SaveScope) { $bridgeArgs += "--save-scope" }
+    foreach ($scopePath in $AllowPaths) { $bridgeArgs += "--allow-paths=$scopePath" }
+    foreach ($scopePath in $GeminiOnlyPaths) { $bridgeArgs += "--gemini-only-paths=$scopePath" }
+    if ($PSBoundParameters.ContainsKey("NarrowWorkdir")) {
+        $bridgeArgs += $(if ($NarrowWorkdir) { "--narrow-workdir" } else { "--no-narrow-workdir" })
+    }
+    if ($IgnoreLearnedScopes) { $bridgeArgs += "--ignore-learned-scopes" }
 
     if ($NativeWindows) {
         $py = Get-Command python -ErrorAction SilentlyContinue
@@ -111,13 +138,13 @@ try {
     }
 
     $bridgeWinForward = $bridgeLocalPath -replace '\\', '/'
-    $bridgeWslPath = (& wsl.exe @distroPrefix -- wslpath -u $bridgeWinForward 2>&1 | Out-String).Trim()
+    $bridgeWslPath = (& wsl.exe @distroPrefix --exec wslpath -u $bridgeWinForward 2>&1 | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or -not $bridgeWslPath) {
         Write-Error "Failed to resolve bridge path inside WSL2. Make sure WSL2 is installed or pass -NativeWindows. Output: $bridgeWslPath"
         exit 1
     }
 
-    & wsl.exe @distroPrefix -- python3 -X utf8 $bridgeWslPath @bridgeArgs
+    & wsl.exe @distroPrefix --exec python3 -X utf8 $bridgeWslPath @bridgeArgs
     exit $LASTEXITCODE
 }
 finally {

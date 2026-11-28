@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import datetime as dt
+import errno
 import json
 import os
 import pathlib
@@ -15,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 PRESET_PREAMBLES: dict[str, str] = {
     "plan": (
@@ -42,6 +45,12 @@ PRESET_PREAMBLES: dict[str, str] = {
 }
 
 CONFIG_NAME = ".codex-collab.json"
+SCOPE_REGISTRY_NAME = "project_scopes.json"
+IGNORED_SCOPE_DIRS = {"node_modules", ".venv", "venv", "__pycache__", "dist", "build", "target"}
+SENSITIVE_SCOPE_NAME = re.compile(
+    r"(?:^|[^a-z0-9])(?:pentest(?:gpt)?|red[-_]?team|exploit|payload|offsec|ctf|xbow|cairn|attack[-_]agent)"
+    r"(?=$|[^a-z0-9])", re.IGNORECASE | re.ASCII,
+)
 
 REFUSAL_CLAUSE = re.compile(
     r"""
@@ -101,7 +110,17 @@ def find_git_root(workdir: pathlib.Path) -> pathlib.Path | None:
     # Linked worktrees and submodules use a .git file.
     for directory in (workdir, *workdir.parents):
         marker = directory / ".git"
-        if marker.is_dir() or marker.is_file():
+        git_dir = marker
+        if marker.is_file():
+            try:
+                text = marker.read_text(encoding="utf-8", errors="surrogateescape").rstrip("\r\n")
+                prefix, _, location = text.partition(": ")
+            except OSError:
+                continue
+            if prefix != "gitdir" or not location:
+                continue
+            git_dir = directory / location
+        if (git_dir / "HEAD").is_file():
             return directory
     return None
 
@@ -133,24 +152,172 @@ def normalize_project_path(path: str) -> str:
     return normalized
 
 
-def load_project_config(path: pathlib.Path) -> tuple[list[str], list[str], bool]:
-    def reject_constant(value: str) -> None:
-        raise ValueError(f"{value} is not a JSON value")
+def reject_constant(value: str) -> None:
+    raise ValueError(f"{value} is not a JSON value")
 
-    config = json.loads(path.read_text(encoding="utf-8-sig"), parse_constant=reject_constant)
+
+def path_list(config: dict, key: str) -> list[str]:
+    entries = config.get(key, [])
+    if not isinstance(entries, list) or any(not isinstance(entry, str) for entry in entries):
+        raise ValueError(f"{key} must be an array of relative path strings")
+    try:
+        return [normalize_project_path(relative_posix_path(entry)) for entry in entries]
+    except ValueError as exc:
+        raise ValueError(f"invalid {key} entry: {exc}") from exc
+
+
+def project_rules(config: dict) -> tuple[list[str], list[str], bool]:
     if not isinstance(config, dict):
         raise ValueError("expected a JSON object")
+    return path_list(config, "codexAllowedPaths"), path_list(config, "geminiOnlyPaths"), bool(config.get("narrowWorkdir", True))
 
-    def path_list(key: str) -> list[str]:
-        entries = config.get(key, [])
-        if not isinstance(entries, list) or any(not isinstance(entry, str) for entry in entries):
-            raise ValueError(f"{key} must be an array of relative path strings")
+
+def load_project_config(path: pathlib.Path) -> tuple[list[str], list[str], bool]:
+    return project_rules(json.loads(path.read_text(encoding="utf-8-sig"), parse_constant=reject_constant))
+
+
+def resolve_data_dir(cli_path: str, wsl_env: bool) -> pathlib.Path:
+    raw = cli_path or os.environ.get("PLUGIN_DATA") or os.environ.get("CODEX_COLLAB_DATA_DIR")
+    if raw:
+        return pathlib.Path(to_runtime_path(raw, wsl_env)).resolve()
+    return pathlib.Path.home() / ".codex" / "antigravity-runs"
+
+
+def read_scope_registry(path: pathlib.Path) -> dict:
+    try:
+        registry = json.loads(path.read_text(encoding="utf-8-sig"), parse_constant=reject_constant)
+    except FileNotFoundError:
+        return {"schemaVersion": 1, "projects": {}}
+    if (
+        not isinstance(registry, dict)
+        or type(registry.get("schemaVersion")) is not int
+        or registry["schemaVersion"] != 1
+        or not isinstance(registry.get("projects"), dict)
+    ):
+        raise ValueError("expected a version 1 project scope registry")
+    return registry
+
+
+def scope_entry(registry: dict, repo_root: pathlib.Path) -> dict | None:
+    entry = registry["projects"].get(repo_root.as_posix())
+    if entry is not None and not isinstance(entry, dict):
+        raise ValueError("expected a project scope object")
+    return entry
+
+
+@contextmanager
+def data_file_lock(path: pathlib.Path):
+    """Keep a stable lock file so independent processes always lock the same file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_name(path.name + ".lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            def acquire():
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            def acquire():
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                acquire()
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"could not lock {path}") from exc
+                time.sleep(0.025)
+        yield  # Closing the handle releases the lock, including on process exit.
+
+
+def update_scope_registry(
+    path: pathlib.Path, repo_root: pathlib.Path, *, settings: dict | None = None, learned=(),
+) -> dict:
+    with data_file_lock(path):
+        registry = read_scope_registry(path)
+        entry = scope_entry(registry, repo_root) or {
+            "codexAllowedPaths": [], "geminiOnlyPaths": [], "narrowWorkdir": False,
+        }
+        entry = {
+            **entry,
+            **(settings or {}),
+            "learnedGeminiOnlyPaths": sorted(set(path_list(entry, "learnedGeminiOnlyPaths")).union(learned) - {"."}),
+            "updatedAt": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        }
+        registry["projects"][repo_root.as_posix()] = entry
+        temporary = None
         try:
-            return [normalize_project_path(relative_posix_path(entry)) for entry in entries]
-        except ValueError as exc:
-            raise ValueError(f"invalid {key} entry: {exc}") from exc
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False,
+            ) as output:
+                temporary = pathlib.Path(output.name)
+                json.dump(registry, output, ensure_ascii=False, indent=2)
+                output.write("\n")
+            # Windows readers can briefly hold a handle that prevents replacement.
+            deadline = time.monotonic() + 1
+            while True:
+                try:
+                    os.replace(temporary, path)
+                    break
+                except PermissionError:
+                    if os.name != "nt" or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.025)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        return entry
 
-    return path_list("codexAllowedPaths"), path_list("geminiOnlyPaths"), bool(config.get("narrowWorkdir", True))
+
+def detect_project_scope(workdir: str | pathlib.Path) -> dict:
+    directory = pathlib.Path(workdir).resolve()
+    git_root = find_git_root(directory)
+    repo_root = git_root or directory
+    denied = []
+    allowed = []
+    has_benign_file = False
+    for child in repo_root.iterdir():
+        if child.name == ".git" or child.is_symlink():
+            continue
+        if child.is_dir():
+            if child.name.startswith(".") or child.name.casefold() in IGNORED_SCOPE_DIRS:
+                continue
+            target = denied if SENSITIVE_SCOPE_NAME.search(child.name) else allowed
+            target.append(child.name + "/")
+        elif child.is_file():
+            has_benign_file = True
+    mixed = bool(denied and (allowed or has_benign_file))
+    return {
+        "repoRoot": repo_root.as_posix(),
+        "mixedRepo": mixed,
+        "existingConfigSource": "repo" if discover_config(directory, git_root) else None,
+        "suggestedGeminiOnlyPaths": sorted(denied),
+        "suggestedCodexAllowedPaths": sorted(allowed) if mixed else [],
+        "narrowWorkdir": mixed,
+    }
+
+def scope_settings(args: argparse.Namespace, detected: dict) -> dict:
+    settings = {}
+    for key, supplied, suggested in (
+        ("codexAllowedPaths", args.allow_paths, "suggestedCodexAllowedPaths"),
+        ("geminiOnlyPaths", args.gemini_only_paths, "suggestedGeminiOnlyPaths"),
+    ):
+        paths = detected[suggested]
+        if supplied is not None:
+            paths = [raw for value in supplied for raw in value.split(",") if raw]
+            normalized = path_list({key: paths}, key)
+            paths = [
+                path + "/" if path != "." and raw.endswith(("/", "\\")) else path
+                for path, raw in zip(normalized, paths)
+            ]
+        settings[key] = sorted(set(paths))
+    settings["narrowWorkdir"] = detected["narrowWorkdir"] if args.narrow_workdir is None else args.narrow_workdir
+    return settings
 
 
 def resolve_scope_paths(values: list[str], workdir: pathlib.Path) -> list[tuple[str, pathlib.Path]]:
@@ -275,6 +442,13 @@ def find_codex_binary() -> str | None:
     return None
 
 
+def unsafe_batch_argument(arg: str) -> bool:
+    # Windows may parse .cmd/.bat arguments through cmd.exe even with shell=False.
+    return bool(re.search(r'[%!^&|<>"\r\n]', arg)) or (
+        not any(char in arg for char in " \t") and any(char in arg for char in "()")
+    )
+
+
 def extract_thread_id(events: list[dict]) -> str:
     for ev in events:
         if not isinstance(ev, dict):
@@ -321,13 +495,11 @@ def extract_agent_message(events: list[dict]) -> str:
     return ""
 
 
-def record_run(record: dict) -> None:
-    codex_home = pathlib.Path(os.environ.get("CODEX_HOME") or (pathlib.Path.home() / ".codex"))
-    runs_dir = codex_home / "antigravity-runs"
+def record_run(data_dir: pathlib.Path, record: dict) -> None:
+    path = data_dir / "history.jsonl"
     entry = {"timestamp": dt.datetime.now(dt.timezone.utc).isoformat(), **record}
     try:
-        runs_dir.mkdir(parents=True, exist_ok=True)
-        with (runs_dir / "history.jsonl").open("a", encoding="utf-8") as history:
+        with data_file_lock(path), path.open("a", encoding="utf-8") as history:
             history.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except OSError as exc:
         print(f"WARNING: could not write Codex audit history: {exc}", file=sys.stderr)
@@ -340,6 +512,15 @@ def main() -> int:
     parser.add_argument("--workdir", default=".")
     parser.add_argument("--scope-paths", action="append", default=[], help="Relative paths, repeatable or comma-separated")
     parser.add_argument("--config", default="", help=f"Override the nearest {CONFIG_NAME}")
+    parser.add_argument("--data-dir", default="", help="Override the global plugin data directory")
+    parser.add_argument("--detect-scope", action="store_true", help="Print project scope suggestions without dispatching")
+    parser.add_argument("--save-scope", action="store_true", help="Save project scope rules in the global registry")
+    parser.add_argument("--allow-paths", action="append", help="Repo-relative allowlist for --save-scope")
+    parser.add_argument("--gemini-only-paths", action="append", help="Repo-relative denylist for --save-scope")
+    narrowing = parser.add_mutually_exclusive_group()
+    narrowing.add_argument("--narrow-workdir", action="store_true", default=None, help="Enable narrowing in --save-scope")
+    narrowing.add_argument("--no-narrow-workdir", dest="narrow_workdir", action="store_false", help="Disable narrowing in --save-scope")
+    parser.add_argument("--ignore-learned-scopes", action="store_true", help="Exclude learned paths from local scope routing")
     parser.add_argument("--prompt", default="")
     parser.add_argument("--prompt-file", default="")
     parser.add_argument("--thread-id", default="")
@@ -359,13 +540,45 @@ def main() -> int:
 
     resolved_workdir = pathlib.Path(workdir).resolve()
     git_root = find_git_root(resolved_workdir)
+    repo_root = git_root or resolved_workdir
     config_path = (
         pathlib.Path(to_runtime_path(args.config, wsl_env)).absolute()
         if args.config else discover_config(resolved_workdir, git_root)
     )
+    data_dir = resolve_data_dir(args.data_dir, wsl_env)
+    registry_path = data_dir / SCOPE_REGISTRY_NAME
+    try:
+        entry = scope_entry(read_scope_registry(registry_path), repo_root)
+        if args.detect_scope or args.save_scope:
+            detected = detect_project_scope(resolved_workdir)
+            if args.config:
+                detected["existingConfigSource"] = "explicit"
+            elif config_path is None and entry is not None:
+                detected["existingConfigSource"] = "global"
+            result = update_scope_registry(
+                registry_path, repo_root, settings=scope_settings(args, detected),
+            ) if args.save_scope else detected
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        learned = (
+            [path for path in path_list(entry, "learnedGeminiOnlyPaths") if path != "."]
+            if entry is not None and not args.ignore_learned_scopes else []
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"ERROR: project scopes ({registry_path}): {exc}", file=sys.stderr)
+        return 2
+
     allowed, denied, should_narrow = [], [], False
     config_root = resolved_workdir
-    if config_path is not None:
+    if config_path is None and entry is not None:
+        config_path = registry_path
+        config_root = repo_root
+        try:
+            allowed, denied, should_narrow = project_rules(entry)
+        except ValueError as exc:
+            print(f"ERROR: invalid config {config_path}: {exc}", file=sys.stderr)
+            return 2
+    elif config_path is not None:
         try:
             allowed, denied, should_narrow = load_project_config(config_path)
             config_dir = config_path.parent.resolve()
@@ -386,8 +599,8 @@ def main() -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
-    # -C is interpreted after subprocess resolves cwd, so scoped runs use an absolute path.
-    effective_workdir = str(pathlib.Path(workdir).absolute()) if scopes else workdir
+    # -C is interpreted after subprocess resolves cwd.
+    effective_workdir = str(pathlib.Path(workdir).absolute())
     runtime = "wsl2" if wsl_env else platform.system().lower()
     record = {
         "runtime": runtime,
@@ -401,10 +614,20 @@ def main() -> int:
     if config_path is not None:
         record["config_path"] = str(config_path)
 
-    if scopes and (allowed or denied):
+    if scopes and (allowed or denied or learned):
         reason, blocked_paths = check_scope_routes(scopes, resolved_workdir, config_root, allowed, denied)
+        if learned:
+            # Learned rules always use repo-relative paths, including with a nested or external config.
+            _, learned_blocks = check_scope_routes(scopes, resolved_workdir, repo_root, [], learned)
+            if learned_blocks:
+                if reason == "geminiOnlyPaths":
+                    denied_names = set(blocked_paths).union(learned_blocks)
+                    blocked_paths = [name for name, _ in scopes if name in denied_names]
+                else:
+                    blocked_paths = learned_blocks
+                reason = "geminiOnlyPaths"
         if blocked_paths:
-            record_run({
+            record_run(data_dir, {
                 **record, "exit_code": 3, "route_to": "gemini",
                 "blocked_reason": reason, "blocked_paths": blocked_paths,
             })
@@ -458,7 +681,19 @@ def main() -> int:
         out_file = tf.name
 
     try:
+        if (
+            runtime == "windows" and args.mode in ("ask", "review")
+            and pathlib.Path(codex_bin).suffix.lower() in (".cmd", ".bat")
+            and any(unsafe_batch_argument(arg) for arg in (
+                codex_bin, effective_workdir, out_file, args.model, args.effort, args.base, args.commit,
+            ))
+        ):
+            print("ERROR: Use the native Codex executable for Windows arguments with shell metacharacters.", file=sys.stderr)
+            return 2
+
         common_opts: list[str] = ["--skip-git-repo-check", "--json", "-o", out_file]
+        if args.mode in ("ask", "review"):
+            common_opts += ["-c", 'approval_policy="never"']
         if args.model:
             common_opts += ["-m", args.model]
         if args.effort:
@@ -475,7 +710,6 @@ def main() -> int:
             # codex-cli forbids combining --uncommitted/--base/--commit with a custom [PROMPT].
             # When custom instructions or a preset are supplied alongside a diff scope, run
             # read-only `codex exec` with the scope explicitly stated in the prompt.
-            has_scope = bool(args.base or args.commit or args.uncommitted)
             if prompt.strip():
                 scope_note = ""
                 if args.base:
@@ -488,14 +722,14 @@ def main() -> int:
                         "(run git status, git diff, git diff --cached, and read untracked source files).\n\n"
                     )
                 prompt = scope_note + prompt
-                cmd = [codex_bin, "exec", "-s", "read-only", "-C", workdir] + common_opts + ["-"]
+                cmd = [codex_bin, "exec", "-s", "read-only", "-C", effective_workdir] + common_opts + ["-"]
             else:
-                cmd = [codex_bin, "exec", "review"]
+                cmd = [codex_bin, "exec", "review", "-c", 'sandbox_mode="read-only"']
                 if args.base:
                     cmd += ["--base", args.base]
                 elif args.commit:
                     cmd += ["--commit", args.commit]
-                elif has_scope or True:
+                else:
                     cmd.append("--uncommitted")
                 cmd += common_opts
         else:  # resume
@@ -547,6 +781,10 @@ def main() -> int:
         response_text = final_msg or extract_agent_message(events) or "\n".join(raw_non_json)
         refused = detect_policy_refusal(response_text, args.mode, files_changed)
         exit_code = 4 if refused else proc.returncode
+        if not refused and exit_code in (3, 4):
+            # The bridge reserves these codes for scope routing and detected refusals.
+            record["codex_exit_code"] = exit_code
+            exit_code = 1
         record.update({
             "preset": effective_preset or "none",
             "effective_workdir": effective_workdir,
@@ -557,7 +795,21 @@ def main() -> int:
         })
         if refused:
             record["refused"] = True
-        record_run(record)
+            if scopes:
+                learned_paths = sorted({
+                    path.relative_to(repo_root).as_posix()
+                    for name, resolved in scopes if resolved != repo_root
+                    for path in (resolved_workdir / name, resolved)
+                    if path != repo_root
+                })
+                record["learned_blocked_paths"] = []
+                if learned_paths:
+                    try:
+                        update_scope_registry(registry_path, repo_root, learned=learned_paths)
+                        record["learned_blocked_paths"] = learned_paths
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        print(f"WARNING: could not save refused project scopes: {exc}", file=sys.stderr)
+        record_run(data_dir, record)
 
         print("=== CODEX RESULT ===")
         print(f"runtime: {runtime}")
@@ -574,18 +826,18 @@ def main() -> int:
             print(f"config_path: {config_path}")
         print(f"thread_id: {thread_id or 'N/A'}")
         print(f"exit_code: {exit_code}")
+        if "codex_exit_code" in record:
+            print(f"codex_exit_code: {record['codex_exit_code']}")
         if refused:
             print("refused: true")
             print("refusal_action: stop-loss-fallback-to-gemini")
+            if "learned_blocked_paths" in record:
+                print("learned_blocked_paths: " + json.dumps(record["learned_blocked_paths"], ensure_ascii=False))
         if usage:
             print("usage: " + json.dumps(usage, ensure_ascii=False))
         print("--- RESPONSE ---")
-        if refused:
+        if response_text:
             print(response_text)
-        elif final_msg:
-            print(final_msg)
-        elif raw_non_json:
-            print("\n".join(raw_non_json))
         elif errors:
             print("ERRORS:\n" + "\n".join(errors))
         elif stderr_text.strip():

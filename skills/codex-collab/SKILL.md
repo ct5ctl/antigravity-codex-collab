@@ -36,7 +36,7 @@ Locate the script directory relative to this `SKILL.md` file (`./scripts/`):
 Both wrappers call `./scripts/codex_bridge.py` (Python 3 stdlib only), handling
 Windows-to-WSL path translation, UTF-8 prompts, built-in structured presets,
 JSONL `thread_id` extraction, token usage reporting, and audit logging
-(`~/.codex/antigravity-runs/history.jsonl`).
+(`history.jsonl` in the plugin data directory).
 
 ## Model & Reasoning Effort Tiers
 
@@ -89,7 +89,8 @@ Optional diff scope flags: `-Base main` / `--base main` or `-Commit <sha>` / `--
 In `balanced`, verify factual premises before dispatching. In `codex-first`
 **Thin Dispatch**, keep Gemini's pre-reads minimal and instruct Codex to inspect
 relevant files, implement, run tests itself, and return a concise receipt.
-Prefer `-Worktree` / `--worktree` when isolating parallel edits.
+Run edits serially under the Single-Writer Rule. Use `-Worktree` / `--worktree`
+when the serial edit needs an isolated checkout.
 
 **Windows (PowerShell):**
 ```powershell
@@ -125,15 +126,30 @@ bash "<skill-dir>/scripts/invoke-codex.sh" \
 
 ## Project Scope & Refusal Stop-Loss
 
+On unfamiliar projects where routing matters, run `invoke-codex.sh --workdir
+<project> --detect-scope` (PowerShell `-Workdir <project> -DetectScope`). This
+prints JSON with the repo root, config source, and scope suggestions from a
+top-level directory scan. Review the proposed paths in the normal confirmation
+prompt, then run `--save-scope` / `-SaveScope`. The save prints the entry and
+writes only to the global `project_scopes.json`. Use repeatable
+`--allow-paths` and `--gemini-only-paths` and `--narrow-workdir` or
+`--no-narrow-workdir` to override detection fields on save. PowerShell equivalents
+are `-AllowPaths`, `-GeminiOnlyPaths`, and `-NarrowWorkdir[:$false]`.
+
+The registry uses the resolved Git root, or the resolved workdir for non-Git
+projects. The data directory comes from `--data-dir` / `-DataDir`, `PLUGIN_DATA`,
+`CODEX_COLLAB_DATA_DIR`, or `~/.codex/antigravity-runs`, in that order.
+
 Use `-ScopePaths @("libs/graph/store.py", "libs/graph/view.py")` when calling the
 script directly in PowerShell. In Bash, use repeated `--scope-paths` flags or
 `--scope-paths libs/graph/store.py,libs/graph/view.py`. Paths are relative to
 `Workdir` and use forward slashes. Absolute paths and paths resolving outside
 the workdir are usage errors (exit `2`).
 
-Place an optional `.codex-collab.json` in the workdir or an ancestor up to
-the Git root. The nearest file wins. Use `-Config <file>` / `--config <file>`
-to load a specific file. Relative config filenames resolve from the launch
+`-Config <file>` / `--config <file>` takes precedence over the nearest optional
+`.codex-collab.json` in the workdir or its ancestors up to the Git root. The
+global entry supplies settings when neither file applies. Global rules use
+repo-relative paths. Relative config filenames resolve from the launch
 directory. When the config is between the workdir and the Git root, its rules
 are relative to the config directory. Other configs use workdir-relative rules.
 
@@ -148,7 +164,7 @@ are relative to the config directory. Other configs use workdir-relative rules.
 Rules match whole paths and their descendants. `geminiOnlyPaths` takes
 precedence, including when a scoped directory contains a listed path.
 A non-empty `codexAllowedPaths` requires every scoped path to match.
-`narrowWorkdir` defaults to `true` when a config is loaded. Eligible `ask` and
+`narrowWorkdir` defaults to `true` in explicit config files. Eligible `ask` and
 `edit` runs start in the deepest common existing subdirectory of the scope
 if the allowlist permits it. Review, resume, and worktree runs use the
 original workdir. Results report `effective_workdir` and, when loaded,
@@ -164,6 +180,50 @@ On exit `3` or `4` with the corresponding result marker, stop immediately.
 Never reword, retry, or work around a refusal. Gemini can handle permitted
 work under its own policies or ask the user to narrow the scope to standalone
 general-purpose modules.
+
+On exit `4`, provided scope paths are learned in the global registry and
+reported as `learned_blocked_paths` in the result and audit history. The repo
+root is excluded. The learned paths augment `geminiOnlyPaths` even with an
+explicit config. `--ignore-learned-scopes` / `-IgnoreLearnedScopes` excludes
+those additions from local routing for that invocation. The zero-retry rule
+still applies.
+
+## Read-Only Parallel Dispatch
+
+Use one dispatch for two or three independent analyses. Check the Codex 5h
+quota first and run one worker at a time when less than 30% remains. The
+dispatcher validates every task before launching workers and accepts only
+`ask` and `review`. Run all `edit` tasks serially under the Single-Writer Rule.
+
+Save a task manifest in a scratch location or pipe the JSON via `--tasks-file -`.
+For example, `tasks.json` could contain:
+
+```json
+{
+  "max_workers": 2,
+  "tasks": [
+    {"id": "correctness", "mode": "review", "uncommitted": true, "prompt": "Review graph changes for correctness.", "scope_paths": ["libs/graph/"]},
+    {"id": "coverage", "mode": "ask", "prompt": "Identify missing graph test coverage.", "scope_paths": ["tests/graph/"]}
+  ]
+}
+```
+
+```bash
+bash ./scripts/invoke-codex-parallel.sh --tasks-file tasks.json --workdir /path/to/project --json
+```
+
+```powershell
+./scripts/invoke-codex-parallel.ps1 -TasksFile tasks.json -Workdir <project-path> -Json
+```
+
+`python3 ./scripts/codex_parallel.py` accepts the same flags as the shell launcher.
+The manifest may also be a bare task array. Add `--data-dir` and `--config`
+to set worker defaults. `--max-workers` overrides the manifest setting, with
+a CLI range of 1–4 and a default of up to three workers. Omit `--json` for
+the text report. Both formats follow
+manifest order and include every result. The aggregate exit code is the first
+usage or system error in manifest order, otherwise `4` for any refusal, `3` for
+any pre-block, or `0` for all successes.
 
 ## Guardrails (Mandatory)
 

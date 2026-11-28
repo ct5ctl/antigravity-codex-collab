@@ -72,8 +72,15 @@ Uses `get_collab_status` to compare **live Codex 5h/7d remaining quota & reset c
 
 ### Scope Boundaries & Refusal Stop-Loss
 
-- Honor `.codex-collab.json` when present and pass workdir-relative paths with `-ScopePaths` / `--scope-paths` for scoped dispatches. Apply `codexAllowedPaths` and `geminiOnlyPaths` so restricted modules and domain adapters stay with Gemini. Use `narrowWorkdir` to start eligible Codex runs in the standalone module's directory.
-- **Zero-Retry Refusal Stop-Loss.** On `refused: true` (exit `4`) or `route_to: gemini` (exit `3`), stop the Codex dispatch immediately. Never reword, retry, or try to work around a refusal. Handle permitted work in Gemini under its own policies, or ask the user to narrow the scope to standalone general-purpose modules.
+- On an unfamiliar project where scope boundaries matter, run the lightweight `--detect-scope` / `-DetectScope` scan. Include any proposed boundary and global save in the normal pre-invocation confirmation. After confirmation, use `--save-scope` / `-SaveScope` to write to the plugin data directory's `project_scopes.json` and keep the project tree clean.
+- Apply scope settings from `--config`, the nearest optional `.codex-collab.json`, or the global entry, in that order. Learned refusal paths apply alongside the effective config. Pass workdir-relative paths with `-ScopePaths` / `--scope-paths` and use `narrowWorkdir` to start eligible Codex runs in the standalone module's directory.
+- **Zero-Retry Refusal Stop-Loss.** On `refused: true` (exit `4`) or `route_to: gemini` (exit `3`), stop the affected Codex dispatch immediately. Never reword, retry, or try to work around a refusal. The bridge automatically learns scoped refusal paths on exit `4`, excluding the repository root, and pre-blocks later dispatches to them. Handle permitted work in Gemini under its own policies, or ask the user to narrow the scope to standalone general-purpose modules.
+
+### Read-Only Parallel Dispatch Protocol
+
+- For two or three independent read-only analyses, use `invoke-codex-parallel` in one command with `max_workers <= 3`. Examples include separate reviews for correctness, security, and test coverage, independent module exploration, or unbiased design checks. Include the batch in the normal confirmation prompt and give each worker its own focus and relevant scope paths.
+- **Quota Guard.** Check Codex 5h remaining through `get_collab_status`. Below 30%, run the checks serially with one worker at a time.
+- **Single-Writer Rule.** Run `edit` tasks serially. `codex_parallel.py` accepts only `ask` and `review` and rejects an entire manifest containing `edit`, `resume`, or any other mode with exit `2` before starting a worker.
 
 ## 5. Verification, Communication & Safety Discipline
 

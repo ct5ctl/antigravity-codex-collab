@@ -62,7 +62,12 @@ git clone https://github.com/ct5ctl/antigravity-codex-collab.git ~/.gemini/confi
 
 ### 项目范围路由与拒绝止损
 
-可在项目根目录放置 `.codex-collab.json`。
+在陌生项目中，可先用 `--detect-scope`（PowerShell `-DetectScope`）扫描顶层目录并查看范围建议。
+确认后用 `--save-scope`（`-SaveScope`）将规则保存到全局 `project_scopes.json`，项目目录保持干净。
+注册表和审计日志使用同一个数据目录，依次取 `--data-dir` / `-DataDir`、`PLUGIN_DATA`、
+`CODEX_COLLAB_DATA_DIR` 或 `~/.codex/antigravity-runs`。
+
+可选的项目级 `.codex-collab.json` 优先于全局设置。也可通过 `--config` 或 `-Config` 显式指定优先级最高的配置文件。
 
 ```json
 {
@@ -75,12 +80,22 @@ git clone https://github.com/ct5ctl/antigravity-codex-collab.git ~/.gemini/confi
 通过 `--scope-paths libs/graph/store.py,libs/graph/view.py` 或 PowerShell
 的 `-ScopePaths @("libs/graph/store.py", "libs/graph/view.py")` 传入相对于工作目录的路径。
 桥接脚本先检查 Gemini 专属路径，再检查非空的 Codex 允许列表。符合条件的
-`ask` 和 `edit` 可以在最深的共同允许子目录中运行。可用 `--config` 或
-`-Config` 指定配置文件。
+`ask` 和 `edit` 可以在最深的共同允许子目录中运行。
 
 范围检查未通过时，脚本在启动 Codex 前返回退出码 `3` 和 `route_to: gemini`。
-检测到 Codex 拒绝时，脚本返回退出码 `4` 和 `refused: true`。遇到任一结果都应立即停止
-本次派发。Gemini 可以按自身政策处理允许的工作，也可以请用户缩小范围。不得改写提示词重试或绕过拒绝。
+检测到 Codex 拒绝时，脚本返回退出码 `4` 和 `refused: true`，并将已传入的范围路径自动记录到
+全局注册表，仓库根目录除外。即使配置文件覆盖全局设置，已记录的拒绝路径仍会生效。
+遇到任一结果都应立即停止对应派发。Gemini 可以按自身政策处理允许的工作，也可以请用户缩小范围。
+不得改写提示词重试或绕过拒绝。
+
+### 只读并行派发
+
+使用 `invoke-codex-parallel.sh --tasks-file tasks.json` 或
+`invoke-codex-parallel.ps1 -TasksFile tasks.json`，可用一条命令派发两到三个独立的
+`ask` 或 `review` 任务。添加 `--json` 或 `-Json` 可按任务清单顺序获得结构化结果。
+Codex 的 5 小时剩余额度低于 30% 时，改为串行检查。所有 `edit` 任务遵循单写入者规则串行执行。
+如果清单中存在不支持的模式，派发器会在启动任何工作进程前拒绝整个清单。
+[任务清单示例](./skills/codex-collab/SKILL.md#read-only-parallel-dispatch)
 
 ## 运行单元测试
 

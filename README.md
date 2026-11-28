@@ -65,7 +65,15 @@ Talk naturally to Gemini in Antigravity:
 
 ### Project Scope & Refusal Stop-Loss
 
-Put an optional `.codex-collab.json` in the project root.
+Use `--detect-scope` (`-DetectScope` in PowerShell) to scan an unfamiliar
+project and print suggested module boundaries. Confirm the suggestions, then
+use `--save-scope` (`-SaveScope`) to save them in the global `project_scopes.json`.
+The registry and audit history live under `--data-dir` / `-DataDir`,
+`PLUGIN_DATA`, `CODEX_COLLAB_DATA_DIR`, or `~/.codex/antigravity-runs`, in that
+order. The project tree stays clean.
+
+An optional `.codex-collab.json` in the project overrides the global settings.
+Use `--config` or `-Config` to select a higher-priority config explicitly.
 
 ```json
 {
@@ -79,12 +87,24 @@ Pass workdir-relative paths with `--scope-paths libs/graph/store.py,libs/graph/v
 or PowerShell `-ScopePaths @("libs/graph/store.py", "libs/graph/view.py")`. The
 bridge checks the Gemini-only rules first, then any non-empty allowlist.
 Eligible `ask` and `edit` runs can start in the deepest common allowed
-subdirectory. Use `--config` or `-Config` to select a specific config file.
+subdirectory.
 
 A blocked scope exits with code `3` and `route_to: gemini` before starting
-Codex. A detected refusal exits with code `4` and `refused: true`. Both end
-the dispatch immediately. Gemini may handle permitted work under its own
-policies, or ask the user to narrow the scope. Never reword or retry a refusal.
+Codex. A detected refusal exits with code `4` and `refused: true`. The bridge
+learns the provided scope paths in the global registry, excluding the repo
+root. Learned paths also apply when a config file overrides global settings.
+Both results end the affected dispatch immediately. Never reword or retry a
+refusal.
+
+### Read-Only Parallel Dispatch
+
+Use `invoke-codex-parallel.sh --tasks-file tasks.json` or
+`invoke-codex-parallel.ps1 -TasksFile tasks.json` for two or three independent
+`ask` or `review` tasks in one command. Add `--json` or `-Json` for structured
+results in manifest order. When Codex 5h quota remaining is below 30%, run the
+checks serially. All `edit` tasks run serially under the Single-Writer Rule.
+The dispatcher rejects any manifest containing an unsupported mode before
+launching a worker. [Task manifest example](./skills/codex-collab/SKILL.md#read-only-parallel-dispatch)
 
 ## Directory Structure
 
@@ -105,11 +125,15 @@ policies, or ask the user to narrow the scope. Never reword or retry a refusal.
 ├── ui-src/                                  # Readable UI source & esbuild script (dev only)
 ├── tests/
 │   ├── test_codex_bridge.py                 # Python stdlib unit tests
+│   ├── test_codex_parallel.py               # Read-only dispatcher tests
 │   └── test_quota_and_mcp.mjs               # Node built-in unit tests
 └── skills/codex-collab/
     ├── SKILL.md                             # Cross-platform delegation runbook
     └── scripts/
         ├── codex_bridge.py                  # Pure-Python Codex CLI runner & JSONL parser
+        ├── codex_parallel.py                # Read-only batch dispatcher
+        ├── invoke-codex-parallel.ps1        # Windows batch launcher
+        ├── invoke-codex-parallel.sh         # macOS / Linux batch launcher
         ├── invoke-codex.ps1                 # Windows (WSL2 / native) launcher
         └── invoke-codex.sh                  # macOS / Linux launcher
 ```
