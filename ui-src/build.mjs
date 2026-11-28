@@ -22,13 +22,20 @@ const res = await build({
   write: false,
 });
 
-const js = res.outputFiles[0].text.replace(/<\/script>/gi, "<\\/script>");
+const js = res.outputFiles[0].text.replace(/<\/script/gi, "<\\/script");
 const tpl = fs.readFileSync(path.join(__dirname, "template.html"), "utf8");
-if (!tpl.includes("/* __INLINE_BUNDLE__ */")) {
-  throw new Error("Placeholder /* __INLINE_BUNDLE__ */ missing in template.html");
+const placeholder = "/* __INLINE_BUNDLE__ */";
+if (!tpl.includes(placeholder)) {
+  throw new Error(`Placeholder ${placeholder} missing in template.html`);
 }
 
-const outHtml = tpl.replace("/* __INLINE_BUNDLE__ */", js);
+// Use a function replacer so `$&`, "$'", "$`", and "$$" inside minified JS are NEVER expanded as regex templates.
+const outHtml = tpl.replace(placeholder, () => js);
+const doctypeCount = (outHtml.match(/<!doctype html>/gi) || []).length;
+if (doctypeCount !== 1 || outHtml.includes(placeholder)) {
+  throw new Error(`Corrupted HTML bundle detected (doctypeCount=${doctypeCount})`);
+}
+
 const outDir = path.join(repoRoot, "ui");
 fs.mkdirSync(outDir, { recursive: true });
 const outFile = path.join(outDir, "dashboard.html");

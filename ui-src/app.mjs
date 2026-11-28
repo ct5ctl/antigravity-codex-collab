@@ -259,9 +259,20 @@ async function refreshSnapshot() {
     if (res?.structuredContent) {
       nextSnap = res.structuredContent;
       showToast("额度状态已刷新");
+    } else if (!nextSnap) {
+      const msg = res?.content?.[0]?.text || "未返回结构化状态数据";
+      el("rec-badge").textContent = "加载异常";
+      el("rec-badge").className = "pill badge-danger";
+      el("rec-reason").textContent = msg;
     }
   } catch (err) {
-    showToast(`刷新失败: ${err?.message || err}`);
+    const msg = `刷新失败: ${err?.message || err}`;
+    showToast(msg);
+    if (!nextSnap) {
+      el("rec-badge").textContent = "读取失败";
+      el("rec-badge").className = "pill badge-danger";
+      el("rec-reason").textContent = msg;
+    }
   } finally {
     busy = false;
     el("refresh-btn").disabled = false;
@@ -331,6 +342,24 @@ async function boot() {
   }
 }
 
+window.addEventListener("error", (ev) => {
+  if (!currentSnapshot && el("rec-reason")) {
+    el("rec-badge").textContent = "脚本错误";
+    el("rec-badge").className = "pill badge-danger";
+    el("rec-reason").textContent = `运行时错误: ${ev?.message || "unknown"}`;
+  }
+});
+
+window.addEventListener("unhandledrejection", (ev) => {
+  if (!currentSnapshot && el("rec-reason")) {
+    el("rec-badge").textContent = "脚本错误";
+    el("rec-badge").className = "pill badge-danger";
+    el("rec-reason").textContent = `未捕获异常: ${ev?.reason?.message || ev?.reason || "unknown"}`;
+  }
+});
+
 boot().catch((err) => {
+  el("rec-badge").textContent = "初始化失败";
+  el("rec-badge").className = "pill badge-danger";
   el("rec-reason").textContent = `初始化失败: ${err?.message || err}`;
 });

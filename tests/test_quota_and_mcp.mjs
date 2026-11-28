@@ -419,11 +419,39 @@ test("UI saveSettings reads dropdown BEFORE render and clears busy BEFORE final 
 
   for (const fnName of ["refreshSnapshot", "saveSettings"]) {
     const start = src.indexOf(`async function ${fnName}`);
-    const block = src.slice(start, start + 900);
-    const finBlock = block.slice(block.indexOf("finally {"));
+    const nextFn = src.indexOf("\nasync function ", start + 1);
+    const nextPlainFn = src.indexOf("\nfunction ", start + 1);
+    const candidates = [nextFn, nextPlainFn].filter((i) => i > start);
+    const end = candidates.length ? Math.min(...candidates) : src.length;
+    const block = src.slice(start, end);
+    const finIdx = block.indexOf("finally {");
+    assert.ok(finIdx >= 0, `${fnName} must have a finally block`);
+    const finBlock = block.slice(finIdx);
     assert.ok(
       finBlock.indexOf("busy = false;") >= 0 && finBlock.indexOf("render(") > finBlock.indexOf("busy = false;"),
       `${fnName} must clear busy before final render()`
     );
   }
+});
+
+test("Bundled ui/dashboard.html has valid, uncorrupted inline module JS (no String.replace $ expansion)", () => {
+  const htmlPath = path.join(REPO_ROOT, "ui", "dashboard.html");
+  const html = fs.readFileSync(htmlPath, "utf8");
+  assert.equal((html.match(/<!doctype html>/gi) || []).length, 1, "dashboard.html must contain exactly one doctype");
+  assert.equal(html.includes("/* __INLINE_BUNDLE__ */"), false, "placeholder must be replaced");
+
+  const match = html.match(/<script type="module">([\s\S]*?)<\/script>/);
+  assert.ok(match && match[1].length > 1000, "inline module script must be present");
+
+  const tmp = mkTmpDir();
+  try {
+    const scriptFile = path.join(tmp, "bundle.mjs");
+    fs.writeFileSync(scriptFile, match[1], "utf8");
+    execFileSync(process.execPath, ["--check", scriptFile], { encoding: "utf8" });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  const buildSrc = fs.readFileSync(path.join(REPO_ROOT, "ui-src", "build.mjs"), "utf8");
+  assert.ok(buildSrc.includes("() => js"), "build.mjs must use a callback replacer to avoid $-pattern corruption");
 });
