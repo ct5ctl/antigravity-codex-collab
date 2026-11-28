@@ -5,32 +5,31 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 
 const MODES = [
-  {
-    id: "balanced",
-    label: "均衡模式",
-    sub: "Balanced · 质量优先",
-    desc: "小活 Gemini 秒完，大活按任务特性选最佳分工",
-  },
-  {
-    id: "codex-first",
-    label: "省反重力",
-    sub: "Codex-First · 薄调度",
-    desc: "中大型任务交 Codex 读码/编码/跑测，Gemini 仅沟通派单",
-  },
-  {
-    id: "quota-auto",
-    label: "智能均衡",
-    sub: "Quota-Auto · 额度感知",
-    desc: "按双方 5h/7d 余量与刷新倒计时动态调节倾向",
-  },
+  { id: "balanced", label: "均衡模式", desc: "按任务复杂度和质量要求分工" },
+  { id: "codex-first", label: "省反重力", desc: "Codex 主做中大型任务，Gemini 派单" },
+  { id: "quota-auto", label: "智能均衡", desc: "按双方 5h 与 7d 额度动态分工" },
 ];
+
+const ROUTING_BADGES = {
+  balanced: ["均衡分工", "badge-info"],
+  "codex-first-thin-dispatch": ["Codex 优先", "badge-teal"],
+  "gemini-primary-codex-review": ["Gemini 主写 · Codex 审查", "badge-info"],
+  "gemini-primary-light-review": ["Gemini 主写 · Codex 轻量检查", "badge-warn"],
+  "gemini-fallback": ["Codex 额度吃紧 · 暂用 Gemini", "badge-danger"],
+  "both-constrained": ["双方额度吃紧", "badge-danger"],
+};
 
 let currentSnapshot = null;
 let busy = false;
-let settingsOpen = false;
 let toastTimer = null;
+let modeNoticePending = false;
 let attachedPhraseId = null;
+let attachmentKey = null;
+let attachmentSequence = 0;
 let previewPhrase = null;
+let manageOpen = false;
+let editingPhraseId = null;
+let confirmingDeleteId = null;
 
 const app = new App({ name: "Codex Collab", version: "1.2.0" }, {});
 
@@ -47,13 +46,18 @@ function escapeHtml(str) {
 }
 
 function formatHours(hours) {
-  const h = Number(hours);
-  if (!Number.isFinite(h) || h <= 0) return "即将刷新";
-  if (h < 1) return `${Math.max(1, Math.round(h * 60))}分钟`;
-  if (h < 24) return `${h.toFixed(1)}小时`;
-  const days = Math.floor(h / 24);
-  const remH = Math.round(h - days * 24);
-  return remH > 0 ? `${days}天${remH}小时` : `${days}天`;
+  if (!Number.isFinite(hours) || hours <= 0) return null;
+  if (hours < 1) return `${Math.max(1, Math.round(hours * 60))}分钟`;
+  if (hours < 24) return `${hours.toFixed(1)}小时`;
+  const total = Math.round(hours);
+  const days = Math.floor(total / 24);
+  const remainder = total % 24;
+  return remainder ? `${days}天${remainder}小时` : `${days}天`;
+}
+
+function formatReset(hours) {
+  const duration = formatHours(hours);
+  return duration ? `${duration}后刷新` : "即将刷新";
 }
 
 function formatTokens(n) {
@@ -63,364 +67,425 @@ function formatTokens(n) {
   return String(num);
 }
 
-function barColorClass(usedPct) {
-  if (usedPct >= 85) return "bar-danger";
-  if (usedPct >= 65) return "bar-warn";
-  return "bar-ok";
-}
-
 function showToast(msg) {
-  const t = el("toast");
-  if (!t) return;
-  t.textContent = msg;
-  t.classList.add("show");
-  if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.remove("show"), 2400);
+  const toast = el("toast");
+  toast.textContent = msg;
+  toast.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.classList.remove("show"), 2400);
 }
 
 function render(snap) {
   if (!snap) return;
   currentSnapshot = snap;
 
-  // Mode buttons
   const modesGrid = el("modes-grid");
-  modesGrid.innerHTML = MODES.map((m) => {
-    const active = snap.mode === m.id;
-    return `
-      <button type="button" class="mode-card ${active ? "active" : ""}" data-mode="${m.id}" ${busy ? "disabled" : ""}>
-        <div class="mode-top">
-          <span class="mode-title">${m.label}</span>
-          ${active ? '<span class="mode-dot" title="Active">●</span>' : ""}
-        </div>
-        <div class="mode-sub">${m.sub}</div>
-        <div class="mode-desc">${m.desc}</div>
-      </button>
-    `;
-  }).join("");
-
-  modesGrid.querySelectorAll(".mode-card").forEach((btn) => {
-    btn.addEventListener("click", () => switchMode(btn.getAttribute("data-mode")));
+  modesGrid.innerHTML = MODES.map(({ id, label }) => `
+    <button type="button" class="mode-tab" data-mode="${id}" aria-pressed="${snap.mode === id}" ${busy ? "disabled" : ""}>${label}</button>
+  `).join("");
+  modesGrid.querySelectorAll(".mode-tab").forEach((button) => {
+    button.addEventListener("click", () => switchMode(button.dataset.mode));
   });
+  el("mode-desc").textContent = MODES.find(({ id }) => id === snap.mode)?.desc || "";
+
+  const rec = snap.recommendation || {};
+  const [badgeText, badgeClass] = ROUTING_BADGES[rec.effectiveStrategy] || ROUTING_BADGES.balanced;
+  el("rec-badge").textContent = badgeText;
+  el("rec-badge").className = `pill ${badgeClass}`;
+  el("rec-reason").textContent = rec.reasonZh || "";
+  el("rec-tier").textContent = rec.suggestedCodexTierZh ? `Codex 档位建议 · ${rec.suggestedCodexTierZh}` : "";
 
   renderQuickPhrases(snap.quickPhrases || []);
+  renderQuotas(snap.codex || {}, snap.antigravity || {});
 
-  // Recommendation banner
-  const rec = snap.recommendation || {};
-  const badgeMap = {
-    balanced: { text: "均衡分工", cls: "badge-info" },
-    "codex-first-thin-dispatch": { text: "偏向 Codex · 薄调度", cls: "badge-teal" },
-    "gemini-primary-codex-review": { text: "偏向 Gemini 主写", cls: "badge-blue" },
-    "gemini-primary-light-review": { text: "偏向 Gemini · Codex 轻量", cls: "badge-warn" },
-    "gemini-fallback": { text: "Codex 满载 · 回退 Gemini", cls: "badge-danger" },
-    "both-constrained": { text: "双边吃紧 · 建议轻载/等待", cls: "badge-danger" },
-  };
-  const b = badgeMap[rec.effectiveStrategy] || { text: rec.effectiveStrategy || "Balanced", cls: "badge-info" };
-  el("rec-badge").textContent = b.text;
-  el("rec-badge").className = `pill ${b.cls}`;
-  el("rec-reason").textContent = rec.reason || "";
-  el("rec-tier").textContent = rec.suggestedCodexTier ? `推荐 Codex 档位: ${rec.suggestedCodexTier}` : "";
+  const planSelect = el("plan-select");
+  if (snap.settings?.antigravityPlan) planSelect.value = snap.settings.antigravityPlan;
+  for (const id of ["refresh-btn", "plan-select", "reset-cal-btn", "sync-usage-btn"]) {
+    el(id).disabled = busy;
+  }
+}
 
-  // Codex card
-  const cx = snap.codex || {};
-  el("codex-meta").textContent = cx.available
-    ? `${(cx.planType || "plus").toUpperCase()} · ${cx.source || "local"}`
-    : "未检测到会话快照";
-
+function renderQuotas(cx, ag) {
+  el("codex-meta").textContent = cx.available ? (cx.planType || "plus").toUpperCase() : "等待采样";
+  el("codex-details").hidden = !cx.available;
   if (cx.available) {
-    const p5 = cx.primary;
-    const p7 = cx.secondary;
-    const p5Sub = p5 ? (p5.expired ? "窗口已刷新（等待新会话采样）" : `${formatHours(p5.hoursUntilReset)}后刷新`) : "";
-    const p7Sub = p7 ? (p7.expired ? "周窗口已刷新（等待新会话采样）" : `${formatHours(p7.hoursUntilReset)}后刷新`) : "";
-    el("codex-body").innerHTML = `
-      ${renderBarRow(
-        "5 小时窗口",
-        p5 ? p5.usedPercent : 0,
-        p5 ? `剩 ${p5.remainingPercent}%` : "—",
-        p5Sub
-      )}
-      ${renderBarRow(
-        "7 天周额度",
-        p7 ? p7.usedPercent : 0,
-        p7 ? `剩 ${p7.remainingPercent}%` : "—",
-        p7Sub
-      )}
-      <div class="footnote">来源: 本地 Codex 会话日志（实时快照 · ${cx.observedAt ? new Date(cx.observedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "—"}）</div>
-    `;
+    el("codex-body").innerHTML = renderCodexWindow("5h", cx.primary) + renderCodexWindow("7d", cx.secondary);
+    const source = { local: "本地", windows: "Windows", wsl2: "WSL2" }[cx.source] || "本地";
+    const time = cx.observedAt
+      ? new Date(cx.observedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+      : "";
+    el("codex-source").textContent = `${source} Codex 会话日志${time ? ` · 采样于 ${time}` : ""}`;
   } else {
-    el("codex-body").innerHTML = `<div class="empty-note">运行一次 Codex 后将自动读取本地 5h/7d 官方限额与重置时间。</div>`;
+    el("codex-body").innerHTML = '<p class="empty-note">调用 Codex 后读取 5h 与 7d 额度。</p>';
   }
 
-  // Antigravity card
-  const ag = snap.antigravity || {};
-  const calLabel = {
+  const calibration = {
     "usage-synced": "官方已对齐",
     "auto-calibrated": "自动校准",
     custom: "自定义",
   }[ag.calibrationSource] || "套餐基准";
-  el("ag-meta").textContent = `${ag.planLabel || "Pro"} · ${calLabel}`;
-
-  const w5 = ag.window5h || {};
-  const w7 = ag.window7d || {};
-  const topModels = (ag.topModels7d || [])
-    .slice(0, 3)
-    .map((m) => `<span class="chip">${escapeHtml(m.model)} (${m.calls})</span>`)
-    .join("");
-
-  const cgCalls = ag.pools?.claude_gpt?.window7d?.calls || 0;
-  const cgSummary =
-    cgCalls > 0
-      ? `<div class="footnote">已按模型池独立统计（Claude/GPT 共享池近7日另计 ${cgCalls} 次，不干扰 Gemini 池判断）</div>`
-      : "";
-
+  el("ag-meta").textContent = `${ag.planLabel || "Pro"} · ${calibration}`;
   el("ag-body").innerHTML = `
-    ${renderBarRow(
-      w5.anchored ? "Gemini 池 5h 窗口" : "Gemini 池 5h 滚动估算",
-      w5.usedPercent ?? 0,
-      `剩 ${w5.anchored ? "" : "~"}${w5.remainingPercent ?? 100}%`,
-      w5.anchored
-        ? `${formatHours(w5.hoursUntilNextRelease)}后刷新`
-        : w5.calls ? `${w5.calls}次 · ${formatTokens(w5.weightedTokens)}加权 · ${formatHours(w5.hoursUntilNextRelease)}起释放` : "近5h无消耗"
-    )}
-    ${renderBarRow(
-      w7.anchored ? "Gemini 池 7d 周额度" : "Gemini 池 7d 周负载估算",
-      w7.usedPercent ?? 0,
-      `剩 ${w7.anchored ? "" : "~"}${w7.remainingPercent ?? 100}%`,
-      w7.anchored
-        ? `${formatHours(w7.hoursUntilNextRelease)}后刷新`
-        : w7.calls ? `${w7.calls}次 · ${formatTokens(w7.weightedTokens)} / ${formatTokens(w7.budgetWeightedTokens)}` : "近7d无消耗"
-    )}
-    ${ag.inRecentCooldown ? '<div class="warn-line">⚠ 刚检测到 Gemini 池限流，已自动拉高保护权重</div>' : ""}
-    ${topModels ? `<div class="chips">${topModels}</div>` : ""}
-    ${cgSummary}
-    <div class="footnote">全自动追踪：本地 transcript.jsonl（${ag.scannedConversations || 0} 个近7日会话）+ Stop Hook 限流自校准</div>
+    ${renderGeminiWindow("5h", ag.window5h)}
+    ${renderGeminiWindow("7d", ag.window7d)}
+    ${ag.inRecentCooldown ? '<p class="warn-line">近期检测到 Gemini 限流，已提高保护权重。</p>' : ""}
   `;
 
-  // Settings drawer state
-  const planSelect = el("plan-select");
-  if (planSelect && snap.settings?.antigravityPlan) {
-    planSelect.value = snap.settings.antigravityPlan;
+  const models = (ag.topModels7d || []).map(({ model, calls }) =>
+    `<span class="chip">${escapeHtml(model)} · ${escapeHtml(calls)} 次</span>`
+  ).join("");
+  const sharedCalls = ag.pools?.claude_gpt?.window7d?.calls || 0;
+  el("ag-details").hidden = false;
+  el("ag-breakdown").innerHTML = `
+    ${models ? `<div class="chips">${models}</div>` : "<p>近 7 天未记录模型调用。</p>"}
+    ${sharedCalls ? `<p>Claude/GPT 共享池单独统计，近 7 天 ${escapeHtml(sharedCalls)} 次调用。</p>` : ""}
+    <p>近 7 天扫描 ${escapeHtml(ag.scannedConversations || 0)} 个本地会话日志（transcript.jsonl），按 Stop Hook 限流记录校准。</p>
+  `;
+}
+
+function renderCodexWindow(title, window) {
+  if (!window) return renderBarRow(title, null, "", "等待采样");
+  if (window.expired) return renderBarRow(title, null, "", "窗口已刷新，等待下次调用采样");
+  return renderBarRow(title, window.usedPercent, `剩 ${window.remainingPercent}%`, formatReset(window.hoursUntilReset));
+}
+
+function renderGeminiWindow(title, window) {
+  if (!window) return renderBarRow(title, null, "", "等待采样");
+  if (window.anchored) {
+    return renderBarRow(`Gemini ${title}`, window.usedPercent, `剩 ${window.remainingPercent}%`,
+      formatReset(window.hoursUntilNextRelease));
   }
+  const duration = formatHours(window.hoursUntilNextRelease);
+  const usage = window.calls
+    ? `${window.calls} 次 · ${formatTokens(window.weightedTokens)} 加权${title === "5h" && duration ? ` · ${duration}后开始释放` : ""}`
+    : "窗口内暂无消耗";
+  return renderBarRow(`Gemini ${title} 估算`, window.usedPercent, `约剩 ${window.remainingPercent}%`, usage);
 }
 
 function renderBarRow(title, usedPct, rightText, subText) {
-  const pct = Math.max(0, Math.min(100, Number(usedPct) || 0));
+  const pct = Math.max(0, Math.min(100, usedPct ?? 0));
+  const color = pct >= 85 ? "bar-danger" : pct >= 65 ? "bar-warn" : "bar-ok";
   return `
     <div class="bar-row">
       <div class="bar-head">
         <span class="bar-label">${escapeHtml(title)}</span>
-        <span class="bar-val">${escapeHtml(rightText)}</span>
+        ${rightText ? `<span class="bar-val">${escapeHtml(rightText)}</span>` : ""}
       </div>
-      <div class="bar-track">
-        <div class="bar-fill ${barColorClass(pct)}" style="width:${pct}%"></div>
-      </div>
-      ${subText ? `<div class="bar-sub">${escapeHtml(subText)}</div>` : ""}
+      ${usedPct == null ? "" : `<div class="bar-track" aria-hidden="true"><div class="bar-fill ${color}" style="width:${pct}%"></div></div>`}
+      <p class="bar-sub">${escapeHtml(subText)}</p>
     </div>
   `;
 }
 
+function phraseLabel({ code, label }) {
+  return `${code ? `<span class="phrase-code">${escapeHtml(code)}</span>` : ""}<span>${escapeHtml(label)}</span>`;
+}
+
 function renderQuickPhrases(phrases) {
   const grid = el("phrases-grid");
-  const disabled = busy ? "disabled" : "";
-  grid.innerHTML = phrases.map((phrase) => {
-    const attached = phrase.id === attachedPhraseId;
-    const label = escapeHtml(phrase.label);
-    return `
-      <div class="phrase-pill ${attached ? "active" : ""}">
-        <button type="button" class="phrase-attach" aria-pressed="${attached}" ${disabled}>
-          <code>${escapeHtml(phrase.code)}</code><span>${label}</span>
-        </button>
-        ${phrase.builtin ? "" : `<button type="button" class="phrase-delete" aria-label="删除 ${label}" ${disabled}>×</button>`}
-      </div>
-    `;
-  }).join("");
-  grid.querySelectorAll(".phrase-pill").forEach((pill, index) => {
-    const phrase = phrases[index];
-    pill.querySelector(".phrase-attach").addEventListener("click", () => attachQuickPhrase(phrase));
-    pill.querySelector(".phrase-delete")?.addEventListener("click", (event) => {
-      event.stopPropagation();
-      deleteQuickPhrase(phrase);
-    });
+  grid.innerHTML = phrases.map((phrase) => `
+    <button type="button" class="phrase-pill" data-phrase-id="${escapeHtml(phrase.id)}"
+      aria-pressed="${phrase.id === previewPhrase?.id}" ${busy ? "disabled" : ""}>${phraseLabel(phrase)}</button>
+  `).join("");
+  grid.querySelectorAll(".phrase-pill").forEach((button, index) => {
+    button.addEventListener("click", () => attachQuickPhrase(phrases[index]));
   });
 
-  el("phrase-preview").innerHTML = escapeHtml(previewPhrase?.text || "点击短语将自动附着到下一条对话输入并复制");
-  const clearButton = el("clear-phrase-btn");
-  clearButton.hidden = attachedPhraseId === null;
-  clearButton.disabled = busy;
-  el("toggle-add-phrase-btn").disabled = busy;
+  const hint = el("phrase-hint");
+  hint.hidden = Boolean(previewPhrase);
+  hint.textContent = canAttachPhrase() ? "点击短语，随下一条消息发送。" : "点击短语预览，再复制到对话。";
+  el("phrase-preview-box").hidden = !previewPhrase;
+  el("phrase-preview-status").textContent = attachedPhraseId
+    ? "已附着到下条输入（单次生效，不改全局模式）"
+    : "短语预览";
+  el("phrase-preview").textContent = previewPhrase?.text || "";
+  el("clear-phrase-btn").hidden = !attachedPhraseId;
+  for (const id of ["clear-phrase-btn", "copy-phrase-btn", "cancel-preview-btn", "toggle-add-phrase-btn"]) {
+    el(id).disabled = busy;
+  }
   for (const control of el("add-phrase-form").elements) control.disabled = busy;
+
+  renderManageDrawer(phrases.filter(({ builtin }) => !builtin));
+}
+
+function renderManageDrawer(phrases) {
+  const toggle = el("toggle-manage-phrases-btn");
+  const drawer = el("manage-phrases-drawer");
+  if (phrases.length === 0) manageOpen = false;
+  toggle.hidden = phrases.length === 0;
+  toggle.disabled = busy;
+  toggle.setAttribute("aria-expanded", String(manageOpen));
+  drawer.hidden = !manageOpen;
+  if (!manageOpen) return;
+
+  const list = el("manage-phrases-list");
+  const disabled = busy ? "disabled" : "";
+  list.innerHTML = phrases.map((phrase) => `
+    <li class="manage-row" data-phrase-id="${escapeHtml(phrase.id)}">
+      <span class="manage-label">${phraseLabel(phrase)}</span>
+      <div class="actions">
+        ${phrase.id === confirmingDeleteId ? `
+          <button type="button" class="icon-btn danger-btn" data-action="confirm" aria-label="确认删除 ${escapeHtml(phrase.label)}" ${disabled}>确认删除</button>
+          <button type="button" class="icon-btn" data-action="cancel" ${disabled}>取消</button>
+        ` : `
+          <button type="button" class="icon-btn" data-action="edit" aria-label="编辑 ${escapeHtml(phrase.label)}" ${disabled}>编辑</button>
+          <button type="button" class="icon-btn" data-action="delete" aria-label="删除 ${escapeHtml(phrase.label)}" ${disabled}>删除</button>
+        `}
+      </div>
+    </li>
+  `).join("");
+  list.querySelectorAll(".manage-row").forEach((row, index) => {
+    const phrase = phrases[index];
+    row.querySelector('[data-action="edit"]')?.addEventListener("click", () => openPhraseForm(phrase));
+    row.querySelector('[data-action="delete"]')?.addEventListener("click", () => {
+      confirmingDeleteId = phrase.id;
+      renderManageDrawer(phrases);
+      findManageAction(phrase.id, "confirm")?.focus();
+    });
+    row.querySelector('[data-action="confirm"]')?.addEventListener("click", () => deleteQuickPhrase(phrase));
+    row.querySelector('[data-action="cancel"]')?.addEventListener("click", () => {
+      confirmingDeleteId = null;
+      renderManageDrawer(phrases);
+      findManageAction(phrase.id, "delete")?.focus();
+    });
+  });
+}
+
+function findManageAction(id, action) {
+  if (!manageOpen) return null;
+  const row = Array.from(el("manage-phrases-list").children).find((item) => item.dataset.phraseId === id);
+  return row?.querySelector(`[data-action="${action}"]`);
+}
+
+function canAttachPhrase() {
+  return typeof app.updateModelContext === "function" && Boolean(app.getHostCapabilities?.()?.updateModelContext);
+}
+
+async function syncHostContext(snapshot = currentSnapshot) {
+  if (!canAttachPhrase()) return;
+  const { mode, recommendation } = snapshot;
+  const content = [];
+  if (modeNoticePending) {
+    content.push({
+      type: "text",
+      text: `[codex-collab] 已保存全局协作模式 ${mode}（${recommendation?.effectiveStrategy || mode}，thinDispatch=${Boolean(recommendation?.thinDispatch)}）。这是后续消息的默认模式。`,
+    });
+  }
+  if (attachedPhraseId && previewPhrase?.id === attachedPhraseId) {
+    content.push({
+      type: "text",
+      text: `[codex-collab] 用户为下一条消息附着了单次短语（附着编号 ${attachmentKey}）。仅在收到该编号后的第一条用户消息中应用。若短语与已保存的全局模式 ${mode} 冲突，本次以短语为准。保持全局模式不变，后续消息恢复按全局模式处理。即使宿主再次提供同一附着编号，也不要重复应用。
+${previewPhrase.text}`,
+    });
+  }
+  await app.updateModelContext({ content });
 }
 
 function selectPhrasePreview() {
   const selection = window.getSelection();
   if (!selection) return;
+  const preview = el("phrase-preview");
+  preview.focus();
   const range = document.createRange();
-  range.selectNodeContents(el("phrase-preview"));
+  range.selectNodeContents(preview);
   selection.removeAllRanges();
   selection.addRange(range);
 }
 
 async function attachQuickPhrase(phrase) {
   if (busy) return;
-  if (attachedPhraseId === phrase.id) {
-    await clearQuickPhrase();
+  if (!canAttachPhrase()) {
+    previewPhrase = phrase;
+    renderQuickPhrases(currentSnapshot.quickPhrases);
+    selectPhrasePreview();
     return;
   }
+
+  const previous = { id: attachedPhraseId, key: attachmentKey, phrase: previewPhrase };
   busy = true;
-  render(currentSnapshot);
-  let copied = false;
-  let selectPreview = false;
+  attachedPhraseId = phrase.id;
+  attachmentKey = `${Date.now().toString(36)}-${++attachmentSequence}`;
+  previewPhrase = phrase;
   try {
-    try {
-      const write = navigator.clipboard?.writeText?.(phrase.text);
-      if (write) {
-        await write;
-        copied = true;
-      }
-    } catch {
-      // Clipboard access can be blocked by the host sandbox.
-    }
-    if (app.getHostCapabilities?.()?.updateModelContext) {
-      await app.updateModelContext({ content: [{ type: "text", text: phrase.text }] });
-      attachedPhraseId = phrase.id;
-      previewPhrase = phrase;
-      showToast(`已附着「${phrase.code} ${phrase.label}」到下条输入${copied ? "（已复制）" : ""}`);
-    } else {
-      previewPhrase = phrase;
-      selectPreview = true;
-      showToast(copied ? `已复制「${phrase.code}」（或从下方预览复制）` : `请从下方预览复制「${phrase.code}」`);
-    }
+    renderQuickPhrases(currentSnapshot.quickPhrases);
+    await syncHostContext();
   } catch (err) {
-    if (attachedPhraseId === null) {
-      previewPhrase = phrase;
-      selectPreview = true;
-    }
+    attachedPhraseId = previous.id;
+    attachmentKey = previous.key;
+    previewPhrase = previous.id ? previous.phrase : phrase;
     showToast(`附着失败：${err?.message || err}`);
   } finally {
     busy = false;
-    render(currentSnapshot);
-    if (selectPreview) selectPhrasePreview();
+    renderQuickPhrases(currentSnapshot.quickPhrases);
+    if (attachedPhraseId === null) {
+      selectPhrasePreview();
+    } else {
+      Array.from(el("phrases-grid").children).find((button) => button.dataset.phraseId === phrase.id)?.focus();
+    }
   }
 }
 
-async function clearQuickPhraseContext() {
-  if (app.getHostCapabilities?.()?.updateModelContext) {
-    await app.updateModelContext({ content: [] });
+async function copyQuickPhrase() {
+  if (!previewPhrase || busy) return;
+  try {
+    await navigator.clipboard.writeText(previewPhrase.text);
+    showToast("已复制短语");
+  } catch {
+    selectPhrasePreview();
+    showToast("请手动复制已选中的短语");
   }
-  attachedPhraseId = null;
-  previewPhrase = null;
 }
 
 async function clearQuickPhrase() {
-  if (busy || attachedPhraseId === null) return;
+  if (busy || !previewPhrase) return;
+  const previous = { id: attachedPhraseId, key: attachmentKey, phrase: previewPhrase };
   busy = true;
-  render(currentSnapshot);
+  attachedPhraseId = null;
+  attachmentKey = null;
+  previewPhrase = null;
   try {
-    await clearQuickPhraseContext();
-    showToast("已取消附着");
+    if (previous.id) await syncHostContext();
   } catch (err) {
+    attachedPhraseId = previous.id;
+    attachmentKey = previous.key;
+    previewPhrase = previous.phrase;
     showToast(`取消附着失败：${err?.message || err}`);
   } finally {
     busy = false;
-    render(currentSnapshot);
+    renderQuickPhrases(currentSnapshot.quickPhrases);
+    Array.from(el("phrases-grid").children).find((button) => button.dataset.phraseId === previous.phrase.id)?.focus();
   }
 }
 
-function setAddPhraseFormOpen(open) {
-  el("add-phrase-form").hidden = !open;
-  el("toggle-add-phrase-btn").setAttribute("aria-expanded", String(open));
-  if (open) el("phrase-code").focus();
+function setPhraseFormError(message = "") {
+  const error = el("phrase-form-error");
+  error.textContent = message;
+  error.hidden = !message;
 }
 
-async function addQuickPhrase() {
+function openPhraseForm(phrase) {
+  editingPhraseId = phrase?.id || null;
+  el("phrase-label").value = phrase?.label || "";
+  el("phrase-text").value = phrase?.text || "";
+  el("phrase-code").value = phrase?.code || "";
+  el("save-phrase-btn").textContent = phrase ? "保存修改" : "保存短语";
+  el("add-phrase-form").hidden = false;
+  el("toggle-add-phrase-btn").setAttribute("aria-expanded", String(!phrase));
+  setPhraseFormError();
+  el("phrase-label").focus();
+}
+
+function closePhraseForm() {
+  editingPhraseId = null;
+  el("add-phrase-form").hidden = true;
+  el("toggle-add-phrase-btn").setAttribute("aria-expanded", "false");
+  setPhraseFormError();
+}
+
+async function saveQuickPhrase() {
   if (busy) return;
-  const code = el("phrase-code").value;
   const label = el("phrase-label").value;
   const text = el("phrase-text").value;
-  busy = true;
-  if (currentSnapshot) render(currentSnapshot);
+  const code = el("phrase-code").value;
+  const id = editingPhraseId;
+  const args = id ? { action: "update", id, code, label, text } : { action: "add", code, label, text };
   let nextSnap = currentSnapshot;
+  let saved = false;
+  busy = true;
   try {
-    const res = await app.callServerTool({
-      name: "manage_quick_phrases",
-      arguments: { action: "add", code, label, text },
-    });
+    render(currentSnapshot);
+    setPhraseFormError();
+    const res = await app.callServerTool({ name: "manage_quick_phrases", arguments: args });
     if (res?.isError || !res?.structuredContent) {
-      showToast(`保存失败：${res?.content?.[0]?.text || "未返回短语列表"}`);
+      setPhraseFormError(res?.content?.[0]?.text || "保存失败，请重试。");
       return;
     }
     nextSnap = res.structuredContent;
-    el("add-phrase-form").reset();
-    setAddPhraseFormOpen(false);
-    showToast("已保存短语");
+    saved = true;
+    closePhraseForm();
+    if (id && previewPhrase?.id === id) {
+      previewPhrase = nextSnap.quickPhrases.find((phrase) => phrase.id === id);
+      if (attachedPhraseId === id) await syncHostContext(nextSnap);
+    }
+    showToast(id ? "已保存修改" : "已保存短语");
   } catch (err) {
-    showToast(`保存失败：${err?.message || err}`);
+    if (saved) {
+      showToast(`修改已保存，附着同步失败：${err?.message || err}`);
+    } else {
+      setPhraseFormError(`保存失败：${err?.message || err}`);
+    }
   } finally {
     busy = false;
-    if (nextSnap) render(nextSnap);
+    render(nextSnap);
+    const focusTarget = saved
+      ? (findManageAction(id, "edit") || el("toggle-add-phrase-btn"))
+      : el("save-phrase-btn");
+    focusTarget.focus();
   }
 }
 
 async function deleteQuickPhrase(phrase) {
-  if (busy) return;
-  busy = true;
-  if (currentSnapshot) render(currentSnapshot);
+  if (busy || confirmingDeleteId !== phrase.id) return;
   let nextSnap = currentSnapshot;
+  let deleted = false;
+  busy = true;
   try {
+    render(currentSnapshot);
     const res = await app.callServerTool({
       name: "manage_quick_phrases",
       arguments: { action: "delete", id: phrase.id },
     });
     if (res?.isError || !res?.structuredContent) {
-      showToast(`删除失败：${res?.content?.[0]?.text || "未返回短语列表"}`);
+      showToast(`删除失败：${res?.content?.[0]?.text || "请重试"}`);
       return;
     }
     nextSnap = res.structuredContent;
-    if (attachedPhraseId === phrase.id) {
-      await clearQuickPhraseContext();
-    } else if (previewPhrase?.id === phrase.id) {
-      previewPhrase = null;
+    deleted = true;
+    confirmingDeleteId = null;
+    const wasAttached = attachedPhraseId === phrase.id;
+    if (previewPhrase?.id === phrase.id) previewPhrase = null;
+    if (wasAttached) {
+      attachedPhraseId = null;
+      attachmentKey = null;
+      await syncHostContext(nextSnap);
     }
     showToast("已删除短语");
   } catch (err) {
-    const message = nextSnap !== currentSnapshot ? "短语已删除，取消附着失败" : "删除失败";
+    const message = deleted ? "短语已删除，取消附着失败" : "删除失败";
     showToast(`${message}：${err?.message || err}`);
   } finally {
     busy = false;
-    if (nextSnap) render(nextSnap);
+    if (deleted && editingPhraseId === phrase.id) closePhraseForm();
+    render(nextSnap);
+    const toggle = el("toggle-manage-phrases-btn");
+    (findManageAction(phrase.id, "confirm") || (toggle.hidden ? el("toggle-add-phrase-btn") : toggle)).focus();
   }
 }
 
 async function switchMode(mode) {
-  if (!mode || busy) return;
+  if (!mode || mode === currentSnapshot?.mode || busy) return;
+  let nextSnap = currentSnapshot;
+  let saved = false;
   busy = true;
-  render(currentSnapshot);
   try {
-    const res = await app.callServerTool({
-      name: "set_collab_mode",
-      arguments: { mode },
-    });
-    if (res?.structuredContent) {
-      render(res.structuredContent);
-      showToast(`已切换为 ${mode}`);
-      // Attach pending context pill on the user's next message if supported by this host surface
-      const caps = app.getHostCapabilities?.() || {};
-      if (caps.updateModelContext) {
-        const rec = res.structuredContent.recommendation || {};
-        const content = [{
-          type: "text",
-          text: `[codex-collab] Active collaboration mode switched to "${mode}" (effectiveStrategy=${rec.effectiveStrategy}, thinDispatch=${Boolean(rec.thinDispatch)}). Follow this mode immediately.`,
-        }];
-        if (attachedPhraseId && previewPhrase?.id === attachedPhraseId) {
-          content.push({ type: "text", text: previewPhrase.text });
-        }
-        await app.updateModelContext({ content });
-      }
+    render(currentSnapshot);
+    const res = await app.callServerTool({ name: "set_collab_mode", arguments: { mode } });
+    if (res?.isError || !res?.structuredContent) {
+      showToast(`切换失败：${res?.content?.[0]?.text || "请重试"}`);
+      return;
     }
+    nextSnap = res.structuredContent;
+    saved = true;
+    modeNoticePending = true;
+    await syncHostContext(nextSnap);
+    showToast(`已切换为「${MODES.find(({ id }) => id === mode)?.label}」`);
   } catch (err) {
-    showToast(`切换失败: ${err?.message || err}`);
+    const message = saved ? "模式已保存，对话同步失败" : "切换失败";
+    showToast(`${message}：${err?.message || err}`);
   } finally {
     busy = false;
-    render(currentSnapshot);
+    render(nextSnap);
+    el("modes-grid").querySelector(`[data-mode="${mode}"]`)?.focus();
   }
 }
 
@@ -435,14 +500,17 @@ async function refreshSnapshot() {
       name: "get_collab_status",
       arguments: {},
     });
-    if (res?.structuredContent) {
+    if (!res?.isError && res?.structuredContent) {
       nextSnap = res.structuredContent;
       showToast("额度状态已刷新");
-    } else if (!nextSnap) {
+    } else {
       const msg = res?.content?.[0]?.text || "未返回结构化状态数据";
-      el("rec-badge").textContent = "加载异常";
-      el("rec-badge").className = "pill badge-danger";
-      el("rec-reason").textContent = msg;
+      showToast(`刷新失败：${msg}`);
+      if (!nextSnap) {
+        el("rec-badge").textContent = "加载异常";
+        el("rec-badge").className = "pill badge-danger";
+        el("rec-reason").textContent = msg;
+      }
     }
   } catch (err) {
     const msg = `刷新失败: ${err?.message || err}`;
@@ -474,10 +542,12 @@ async function saveSettings(resetCalibration = false) {
         resetCalibration,
       },
     });
-    if (res?.structuredContent) {
-      nextSnap = res.structuredContent;
-      showToast(resetCalibration ? "已重置自校准上限" : "套餐基准已更新");
+    if (res?.isError || !res?.structuredContent) {
+      showToast(`保存失败：${res?.content?.[0]?.text || "未返回额度状态"}`);
+      return;
     }
+    nextSnap = res.structuredContent;
+    showToast(resetCalibration ? "已重置校准与官方对齐" : "套餐基准已更新");
   } catch (err) {
     showToast(`保存失败: ${err?.message || err}`);
   } finally {
@@ -543,16 +613,34 @@ async function syncUsage() {
 function wireStaticControls() {
   el("refresh-btn").addEventListener("click", refreshSnapshot);
   el("clear-phrase-btn").addEventListener("click", clearQuickPhrase);
+  el("copy-phrase-btn").addEventListener("click", copyQuickPhrase);
+  el("cancel-preview-btn").addEventListener("click", clearQuickPhrase);
+  el("toggle-manage-phrases-btn").addEventListener("click", () => {
+    manageOpen = !manageOpen;
+    confirmingDeleteId = null;
+    if (!manageOpen && editingPhraseId) closePhraseForm();
+    renderManageDrawer(currentSnapshot.quickPhrases.filter(({ builtin }) => !builtin));
+  });
   el("toggle-add-phrase-btn").addEventListener("click", () => {
-    setAddPhraseFormOpen(el("add-phrase-form").hidden);
+    if (el("add-phrase-form").hidden || editingPhraseId) {
+      openPhraseForm();
+    } else {
+      closePhraseForm();
+    }
+  });
+  el("cancel-phrase-form-btn").addEventListener("click", () => {
+    const id = editingPhraseId;
+    closePhraseForm();
+    (findManageAction(id, "edit") || el("toggle-add-phrase-btn")).focus();
   });
   el("add-phrase-form").addEventListener("submit", (event) => {
     event.preventDefault();
-    addQuickPhrase();
+    saveQuickPhrase();
   });
-  el("settings-btn").addEventListener("click", () => {
-    settingsOpen = !settingsOpen;
-    el("settings-drawer").classList.toggle("open", settingsOpen);
+  el("settings-btn").addEventListener("click", (event) => {
+    const drawer = el("settings-drawer");
+    drawer.hidden = !drawer.hidden;
+    event.currentTarget.setAttribute("aria-expanded", String(!drawer.hidden));
   });
   el("plan-select").addEventListener("change", () => saveSettings(false));
   el("sync-usage-btn").addEventListener("click", syncUsage);

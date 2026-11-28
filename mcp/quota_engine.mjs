@@ -17,6 +17,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 
 export const VALID_MODES = ["balanced", "codex-first", "quota-auto"];
 
@@ -135,18 +136,22 @@ function readJsonSafe(filePath) {
   }
 }
 
-function writeJsonAtomic(filePath, obj) {
+function writeJsonAtomic(filePath, obj, { allowCopyFallback = true } = {}) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 7)}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", "utf8");
   try {
     fs.renameSync(tmp, filePath);
-  } catch {
-    fs.copyFileSync(tmp, filePath);
+  } catch (err) {
     try {
-      fs.unlinkSync(tmp);
-    } catch {
-      // ignore cleanup errors
+      if (!allowCopyFallback) throw err;
+      fs.copyFileSync(tmp, filePath);
+    } finally {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // ignore cleanup errors
+      }
     }
   }
 }
@@ -237,29 +242,43 @@ function normalizeUsageAnchor(anchor) {
 }
 
 function normalizeCustomPhrase({ code, label, text }) {
-  code = String(code || "").trim().toLowerCase();
-  label = String(label || "").trim();
-  text = String(text || "").trim();
-  return { id: `custom-${code}`, code, label, text, builtin: false };
+  return {
+    code: typeof code === "string" ? code.trim().toLowerCase() : code ?? "",
+    label: typeof label === "string" ? label.trim() : "",
+    text: typeof text === "string" ? text.trim() : "",
+    builtin: false,
+  };
 }
 
 function customPhraseError({ code, label, text }) {
-  if (!/^[a-z0-9_-]{1,16}$/.test(code)) return "Invalid code: use 1–16 letters, digits, underscores, or hyphens.";
-  if (!label || label.length > 24) return "Invalid label: use 1–24 characters.";
-  if (!text || text.length > 600) return "Invalid text: use 1–600 characters.";
+  if (!label || label.length > 24) return "名称不能为空（1-24字）";
+  if (!text) return "提示词内容不能为空";
+  if (text.length > 600) return "提示词内容最多600字";
+  if (typeof code !== "string" || (code && !/^[a-z0-9_-]{1,16}$/.test(code))) {
+    return "短码仅支持英文/数字/-/_（最多16位）";
+  }
   return null;
 }
 
 function sanitizeCustomPhrases(raw) {
   if (!Array.isArray(raw)) return [];
   const codes = new Set(DEFAULT_QUICK_PHRASES.map(({ code }) => code));
+  const ids = new Set();
   const phrases = [];
-  for (const entry of raw) {
-    if (typeof entry?.code !== "string" || typeof entry.label !== "string" || typeof entry.text !== "string") continue;
+  for (const [index, entry] of raw.entries()) {
+    if (!entry || typeof entry !== "object") continue;
     const phrase = normalizeCustomPhrase(entry);
-    if (codes.has(phrase.code) || customPhraseError(phrase)) continue;
-    codes.add(phrase.code);
-    phrases.push(phrase);
+    if (customPhraseError(phrase) || codes.has(phrase.code)) continue;
+    let id = typeof entry.id === "string" && /^custom-[a-z0-9_-]+$/.test(entry.id)
+      ? entry.id
+      : phrase.code && `custom-${phrase.code}`;
+    if (!id || ids.has(id)) {
+      const digest = createHash("sha256").update(JSON.stringify([index, phrase])).digest("hex");
+      id = `custom-legacy-${digest}`;
+    }
+    if (phrase.code) codes.add(phrase.code);
+    ids.add(id);
+    phrases.push({ id, ...phrase });
     if (phrases.length === MAX_CUSTOM_PHRASES) break;
   }
   return phrases;
@@ -311,35 +330,61 @@ function updateModeState(getPartial, dataDir) {
         : cur.customPhrases,
       updatedAt: new Date().toISOString(),
     };
-    writeJsonAtomic(filePath, next);
+    writeJsonAtomic(filePath, next, { allowCopyFallback: false });
     return next;
   });
 }
 
-export function addCustomPhrase({ code, label, text }, dataDir = defaultDataDir()) {
-  const phrase = normalizeCustomPhrase({ code, label, text });
+function validateCustomPhrase(fields) {
+  const phrase = normalizeCustomPhrase(fields);
   const error = customPhraseError(phrase);
   if (error) throw new Error(error);
+  return phrase;
+}
+
+function checkPhraseCode(state, code, id) {
+  if (code && [...DEFAULT_QUICK_PHRASES, ...state.customPhrases]
+    .some((phrase) => phrase.code === code && phrase.id !== id)) {
+    throw new Error("短码已被占用");
+  }
+}
+
+export function addCustomPhrase(fields, dataDir = defaultDataDir()) {
+  const phrase = validateCustomPhrase(fields);
   return updateModeState((state) => {
-    if (getQuickPhrases(state).some((existing) => existing.code === phrase.code)) {
-      throw new Error(`Duplicate quick phrase code '${phrase.code}'.`);
-    }
+    checkPhraseCode(state, phrase.code);
     if (state.customPhrases.length >= MAX_CUSTOM_PHRASES) {
-      throw new Error(`At most ${MAX_CUSTOM_PHRASES} custom phrases are allowed.`);
+      throw new Error(`最多可保存 ${MAX_CUSTOM_PHRASES} 条自定义短语`);
     }
-    return { customPhrases: [...state.customPhrases, phrase] };
+    return { customPhrases: [...state.customPhrases, { id: `custom-${randomUUID()}`, ...phrase }] };
+  }, dataDir);
+}
+
+export function updateCustomPhrase({ id, ...fields }, dataDir = defaultDataDir()) {
+  const key = typeof id === "string" ? id.trim() : "";
+  if (!key) throw new Error("请指定要编辑的短语 ID");
+  return updateModeState((state) => {
+    if (DEFAULT_QUICK_PHRASES.some(({ id }) => id === key)) throw new Error("内置短语无法编辑");
+    const index = state.customPhrases.findIndex(({ id }) => id === key);
+    if (index < 0) throw new Error("未找到要编辑的短语");
+    const phrase = validateCustomPhrase(fields);
+    checkPhraseCode(state, phrase.code, key);
+    const customPhrases = [...state.customPhrases];
+    customPhrases[index] = { id: key, ...phrase };
+    return { customPhrases };
   }, dataDir);
 }
 
 export function deleteCustomPhrase(idOrCode, dataDir = defaultDataDir(), { by } = {}) {
-  const key = String(idOrCode || "").trim().toLowerCase();
+  const key = typeof idOrCode === "string" ? idOrCode.trim().toLowerCase() : "";
+  if (!key) throw new Error("请指定要删除的短语 ID 或短码");
   return updateModeState((state) => {
-    const phrases = getQuickPhrases(state);
+    const phrases = [...DEFAULT_QUICK_PHRASES, ...state.customPhrases];
     // A valid code can also be another phrase's ID. Honor the explicit MCP field when supplied.
     const phrase = (by !== "code" && phrases.find(({ id }) => id === key)) ||
       (by !== "id" && phrases.find(({ code }) => code === key));
-    if (!phrase) throw new Error("Quick phrase not found.");
-    if (phrase.builtin) throw new Error("Built-in quick phrases cannot be deleted.");
+    if (!phrase) throw new Error("未找到要删除的短语");
+    if (phrase.builtin) throw new Error("内置短语无法删除");
     return { customPhrases: state.customPhrases.filter(({ id }) => id !== phrase.id) };
   }, dataDir);
 }
@@ -959,6 +1004,8 @@ export function readAntigravityUsage({ brainRoots = null, state = null, nowMs = 
 }
 
 export function computeRoutingRecommendation(mode, codex, antigravity) {
+  const solTierZh = "gpt-6.2-sol（中或高）";
+  const lightTierZh = "gpt-6-luna（中）或 gpt-6.2-sol（低）";
   if (mode === "balanced") {
     return {
       activeMode: "balanced",
@@ -967,6 +1014,8 @@ export function computeRoutingRecommendation(mode, codex, antigravity) {
       thinDispatch: false,
       suggestedCodexTier: "gpt-6.2-sol (medium/high) or gpt-6.2-astra for core algorithms",
       reason: "Balanced mode active: route strictly by task complexity and quality fit.",
+      suggestedCodexTierZh: `${solTierZh}；核心算法可用 gpt-6.2-astra`,
+      reasonZh: "小任务由 Gemini 直接处理，复杂任务可交给 Codex 执行或审查。",
       codexHeadroomPerHour: null,
       antigravityHeadroomPerHour: null,
     };
@@ -985,6 +1034,8 @@ export function computeRoutingRecommendation(mode, codex, antigravity) {
         thinDispatch: false,
         suggestedCodexTier: "gpt-6-luna (medium) — Codex near limit",
         reason: "Codex-First is enabled, but Codex is >=95% used. Temporarily fall back to Gemini until Codex resets.",
+        suggestedCodexTierZh: "gpt-6-luna（中）",
+        reasonZh: "Codex 有窗口用量达到 95%，刷新前暂由 Gemini 执行。",
         codexHeadroomPerHour: 0,
         antigravityHeadroomPerHour: null,
       };
@@ -996,6 +1047,8 @@ export function computeRoutingRecommendation(mode, codex, antigravity) {
       thinDispatch: true,
       suggestedCodexTier: "gpt-6.2-sol (medium) for standard tasks, gpt-6.2-astra (medium/high) for heavy tasks",
       reason: "Codex-First (Thin Dispatch) active: offload medium+ tasks (>1 file / >30 lines / multi-step debug) to Codex; keep Gemini lean.",
+      suggestedCodexTierZh: "常规 gpt-6.2-sol（中），复杂任务 gpt-6.2-astra（中或高）",
+      reasonZh: "跨文件修改和多步调试交给 Codex，Gemini 负责沟通与派单。",
       codexHeadroomPerHour: null,
       antigravityHeadroomPerHour: null,
     };
@@ -1037,6 +1090,8 @@ export function computeRoutingRecommendation(mode, codex, antigravity) {
         thinDispatch: false,
         suggestedCodexTier: "gpt-6-luna (low/medium) — both sides near limit",
         reason: `Both sides are near limit (Gemini min margin ${agEffRem}%, Codex min margin ${cxEffRem}%). Keep tasks minimal or wait for the sooner window reset.`,
+        suggestedCodexTierZh: "gpt-6-luna（低或中）",
+        reasonZh: `两边都接近限额（Gemini 最低剩 ${agEffRem}%，Codex 最低剩 ${cxEffRem}%）。缩小任务范围，或等任一窗口刷新。`,
         codexHeadroomPerHour: cxHeadroom,
         antigravityHeadroomPerHour: agHeadroom,
       };
@@ -1049,6 +1104,8 @@ export function computeRoutingRecommendation(mode, codex, antigravity) {
         thinDispatch: true,
         suggestedCodexTier: "gpt-6-luna (medium) or gpt-6.2-sol (low)",
         reason: `Both sides are tight, but Codex has more effective margin (${cxEffRem}% vs Gemini ${agEffRem}%). Use light Codex Thin Dispatch.`,
+        suggestedCodexTierZh: lightTierZh,
+        reasonZh: `两边额度偏紧，Codex 最低剩 ${cxEffRem}%，Gemini 最低剩 ${agEffRem}%。优先给 Codex 派小任务。`,
         codexHeadroomPerHour: cxHeadroom,
         antigravityHeadroomPerHour: agHeadroom,
       };
@@ -1060,6 +1117,8 @@ export function computeRoutingRecommendation(mode, codex, antigravity) {
       thinDispatch: false,
       suggestedCodexTier: "gpt-6-luna (medium) or gpt-6.2-sol (low)",
       reason: `Both sides are tight, with Gemini retaining more effective margin (${agEffRem}% vs Codex ${cxEffRem}%). Use lean Gemini steps with lightweight Codex checks.`,
+      suggestedCodexTierZh: lightTierZh,
+      reasonZh: `两边额度偏紧，Gemini 最低剩 ${agEffRem}%，Codex 最低剩 ${cxEffRem}%。由 Gemini 主写，Codex 做轻量检查。`,
       codexHeadroomPerHour: cxHeadroom,
       antigravityHeadroomPerHour: agHeadroom,
     };
@@ -1073,6 +1132,8 @@ export function computeRoutingRecommendation(mode, codex, antigravity) {
       thinDispatch: true,
       suggestedCodexTier: "gpt-6.2-sol (medium/high)",
       reason: `Antigravity Gemini pool pressure is high (5h ${ag5Used}%, 7d ${ag7Used}%). Auto-shifting to Codex-First Thin Dispatch.`,
+      suggestedCodexTierZh: solTierZh,
+      reasonZh: `Gemini 额度吃紧（5h 已用 ${ag5Used}%，7d 已用 ${ag7Used}%），优先派给 Codex。`,
       codexHeadroomPerHour: cxHeadroom,
       antigravityHeadroomPerHour: agHeadroom,
     };
@@ -1086,6 +1147,8 @@ export function computeRoutingRecommendation(mode, codex, antigravity) {
       thinDispatch: false,
       suggestedCodexTier: "gpt-6-luna (medium) or gpt-6.2-sol (low)",
       reason: `Codex quota pressure is high (5h ${cx5Used}%, 7d ${cx7Used}%). Auto-shifting to Gemini primary coding with lightweight Codex reviews.`,
+      suggestedCodexTierZh: lightTierZh,
+      reasonZh: `Codex 额度吃紧（5h 已用 ${cx5Used}%，7d 已用 ${cx7Used}%），由 Gemini 主写，Codex 做轻量检查。`,
       codexHeadroomPerHour: cxHeadroom,
       antigravityHeadroomPerHour: agHeadroom,
     };
@@ -1100,6 +1163,8 @@ export function computeRoutingRecommendation(mode, codex, antigravity) {
         thinDispatch: true,
         suggestedCodexTier: "gpt-6.2-sol (medium/high)",
         reason: `Codex has higher burn headroom (${cxHeadroom}%/h vs Gemini ${agHeadroom}%/h — ${cx7Rem}% left, resets in ${codex.secondary?.hoursUntilReset ?? "?"}h). Favoring Codex Thin Dispatch.`,
+        suggestedCodexTierZh: solTierZh,
+        reasonZh: `按 7d 余量和刷新时间估算，Codex 每小时可用余量更高（${cxHeadroom}% 对 Gemini ${agHeadroom}%），优先派给 Codex。`,
         codexHeadroomPerHour: cxHeadroom,
         antigravityHeadroomPerHour: agHeadroom,
       };
@@ -1112,6 +1177,8 @@ export function computeRoutingRecommendation(mode, codex, antigravity) {
         thinDispatch: false,
         suggestedCodexTier: "gpt-6.2-sol (medium)",
         reason: `Antigravity Gemini pool has higher burn headroom (${agHeadroom}%/h vs Codex ${cxHeadroom}%/h). Favoring Gemini implementation + Codex adversarial review.`,
+        suggestedCodexTierZh: "gpt-6.2-sol（中）",
+        reasonZh: `Gemini 每小时可用余量更高（${agHeadroom}% 对 Codex ${cxHeadroom}%），由 Gemini 实现，Codex 审查。`,
         codexHeadroomPerHour: cxHeadroom,
         antigravityHeadroomPerHour: agHeadroom,
       };
@@ -1127,6 +1194,10 @@ export function computeRoutingRecommendation(mode, codex, antigravity) {
     reason: cxAvail
       ? `Both sides have balanced headroom (Codex ${cxHeadroom}%/h vs Gemini ${agHeadroom}%/h). Using balanced task-fit routing.`
       : "No recent Codex session snapshot yet; using balanced routing until first Codex run records live rate limits.",
+    suggestedCodexTierZh: solTierZh,
+    reasonZh: cxAvail
+      ? `双方每小时可用余量接近（Codex ${cxHeadroom}%，Gemini ${agHeadroom}%），按任务需要分工。`
+      : "等 Codex 首次调用记录额度，期间按任务需要分工。",
     codexHeadroomPerHour: cxHeadroom,
     antigravityHeadroomPerHour: agHeadroom,
   };

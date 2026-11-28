@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import vm from "node:vm";
 
 import {
   calibrationFilePath,
@@ -211,6 +212,11 @@ test("computeRoutingRecommendation handles expired weekly snapshots, zero-weekly
   const qaBothCritical = computeRoutingRecommendation("quota-auto", codex98, ag99);
   assert.equal(qaBothCritical.effectiveStrategy, "both-constrained");
   assert.equal(qaBothCritical.thinDispatch, false);
+  assert.match(qaBothCritical.reasonZh, /Gemini 最低剩 1%，Codex 最低剩 2%/);
+  assert.match(qaBothCritical.suggestedCodexTierZh, /gpt-6-luna（低或中）/);
+  const codexFirst = computeRoutingRecommendation("codex-first", null, null);
+  assert.match(codexFirst.reasonZh, /交给 Codex/);
+  assert.match(codexFirst.suggestedCodexTierZh, /gpt-6\.2-astra（中或高）/);
 });
 
 test("readCodexQuota picks newest observation regardless of wall-clock age when nowMs is passed", () => {
@@ -694,6 +700,8 @@ test("MCP manages custom phrases in mode state and exposes them in dashboard sna
   assert.deepEqual(tool?._meta?.ui?.visibility, ["app"]);
   assert.deepEqual(tool.inputSchema.required, ["action"]);
   assert.equal(tool.inputSchema.additionalProperties, false);
+  assert.deepEqual(tool.inputSchema.properties.action.enum, ["add", "update", "delete"]);
+  assert.deepEqual(tool.inputSchema.properties.code.type, ["string", "null"]);
 
   let handler = createRequestHandler(opts);
   const call = (name, args = {}) => handler({
@@ -701,11 +709,15 @@ test("MCP manages custom phrases in mode state and exposes them in dashboard sna
     params: { name, arguments: args },
   }).result;
   const manage = (args) => call("manage_quick_phrases", args);
-  const phrase = { id: "custom-bg", code: "bg", label: "查Bug", text: "检查回归 <bug>", builtin: false };
-  const add = { action: "add", code: " BG ", label: ` ${phrase.label} `, text: ` ${phrase.text} ` };
+  const add = { action: "add", code: " BG ", label: " 查Bug ", text: " 检查回归 <bug> " };
+  const added = manage(add).structuredContent.quickPhrases;
+  const { id } = added.at(-1);
+  assert.match(id, /^custom-/);
+  assert.notEqual(id, "custom-bg");
+  const phrase = { id, code: "bg", label: "查Bug", text: "检查回归 <bug>", builtin: false };
   const expectedPhrases = [...DEFAULT_QUICK_PHRASES, phrase];
 
-  assert.deepEqual(manage(add).structuredContent.quickPhrases, expectedPhrases);
+  assert.deepEqual(added, expectedPhrases);
   assert.equal(fs.existsSync(calibrationFilePath(dataDir)), false);
   assert.deepEqual(JSON.parse(fs.readFileSync(modeFilePath(dataDir), "utf8")).customPhrases, [phrase]);
   saveCalibrationState({ autoCalibratedBudget5h: 12_000_000 }, dataDir);
@@ -718,20 +730,21 @@ test("MCP manages custom phrases in mode state and exposes them in dashboard sna
 
   const modeBefore = fs.readFileSync(modeFilePath(dataDir), "utf8");
   for (const [args, error] of [
-    [{ ...add, code: " sg " }, /duplicate|already/i],
-    [{ ...add, code: "bG" }, /duplicate|already/i],
-    [{ ...add, code: "invalid code" }, /code/i],
-    [{ ...add, code: "a".repeat(17) }, /code/i],
-    [{ ...add, label: " " }, /label/i],
-    [{ ...add, label: "a".repeat(25) }, /label/i],
-    [{ ...add, text: "" }, /text/i],
-    [{ ...add, text: "a".repeat(601) }, /text/i],
-    [{ ...add, text: 42 }, /text/i],
+    [{ ...add, code: " sg " }, /短码已被占用/],
+    [{ ...add, code: "bG" }, /短码已被占用/],
+    [{ ...add, code: "invalid code" }, /短码仅支持/],
+    [{ ...add, code: "a".repeat(17) }, /短码仅支持/],
+    [{ ...add, code: false }, /短码仅支持/],
+    [{ ...add, label: " " }, /名称不能为空/],
+    [{ ...add, label: "a".repeat(25) }, /名称不能为空/],
+    [{ ...add, text: "" }, /提示词内容不能为空/],
+    [{ ...add, text: "a".repeat(601) }, /提示词内容最多600字/],
+    [{ ...add, text: 42 }, /提示词内容不能为空/],
     [{ ...add, extra: true }, /extra/i],
-    [{ action: "update" }, /action/i],
-    [{ action: "delete", id: "builtin-fl" }, /built-in/i],
-    [{ action: "delete", code: "SL" }, /not found/i],
-    [{ action: "delete", code: "SC" }, /built-in/i],
+    [{ action: "read" }, /请选择添加、编辑或删除/],
+    [{ action: "delete", id: "builtin-fl" }, /内置短语无法删除/],
+    [{ action: "delete", code: "SL" }, /未找到要删除的短语/],
+    [{ action: "delete", code: "SC" }, /内置短语无法删除/],
   ]) {
     const result = manage(args);
     assert.equal(result?.isError, true, JSON.stringify(args));
@@ -742,12 +755,109 @@ test("MCP manages custom phrases in mode state and exposes them in dashboard sna
   assert.deepEqual(manage({ action: "delete", id: phrase.id }).structuredContent.quickPhrases, DEFAULT_QUICK_PHRASES);
   manage(add);
   assert.deepEqual(manage({ action: "delete", code: " BG " }).structuredContent.quickPhrases, DEFAULT_QUICK_PHRASES);
-  manage(add);
+  const legacyPhrase = { ...phrase, id: "custom-bg" };
+  saveModeState({ customPhrases: [legacyPhrase] }, dataDir);
   manage({ ...add, code: "custom-bg" });
-  assert.deepEqual(manage({ action: "delete", code: "custom-bg" }).structuredContent.quickPhrases, expectedPhrases);
-  manage({ action: "delete", id: phrase.id });
+  assert.deepEqual(manage({ action: "delete", code: "custom-bg" }).structuredContent.quickPhrases,
+    [...DEFAULT_QUICK_PHRASES, legacyPhrase]);
+  manage({ action: "delete", id: legacyPhrase.id });
   assert.deepEqual(loadModeState(dataDir).customPhrases, []);
   assert.equal(fs.readFileSync(calibrationFilePath(dataDir), "utf8"), calibrationBefore);
+});
+
+function quickPhraseRequest(handler, args) {
+  return handler({
+    jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "manage_quick_phrases", arguments: args },
+  }).result;
+}
+
+test("MCP persists phrases added with omitted, null, or blank codes with stable unique IDs", (t) => {
+  const opts = usageFixture(t);
+  const { dataDir } = opts;
+  const handler = createRequestHandler(opts);
+  const fields = { action: "add", label: " 无短码 ", text: " 保留这条提示词 " };
+  const expectedPhrases = [];
+  for (const optional of [{}, { code: null }, { code: "" }, { code: "  " }]) {
+    const result = quickPhraseRequest(handler, { ...fields, ...optional });
+    const phrase = result.structuredContent.quickPhrases.at(-1);
+    assert.match(phrase.id, /^custom-/);
+    assert.deepEqual(phrase, {
+      id: phrase.id, code: "", label: "无短码", text: "保留这条提示词", builtin: false,
+    });
+    expectedPhrases.push(phrase);
+  }
+  assert.equal(new Set(expectedPhrases.map(({ id }) => id)).size, expectedPhrases.length);
+  assert.deepEqual(JSON.parse(fs.readFileSync(modeFilePath(dataDir), "utf8")).customPhrases, expectedPhrases);
+  assert.deepEqual(loadModeState(dataDir).customPhrases, expectedPhrases);
+  const restarted = createRequestHandler(opts)({
+    jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "open_dashboard", arguments: {} },
+  }).result;
+  assert.deepEqual(restarted.structuredContent.quickPhrases, [...DEFAULT_QUICK_PHRASES, ...expectedPhrases]);
+  assert.equal(fs.existsSync(calibrationFilePath(dataDir)), false);
+});
+
+test("MCP edits a custom phrase in place and validates code, identity, and required fields", (t) => {
+  const opts = usageFixture(t);
+  const { dataDir } = opts;
+  const manage = (args) => quickPhraseRequest(createRequestHandler(opts), args);
+  saveModeState({
+    mode: "codex-first",
+    customPhrases: [{ id: "custom-legacy", code: "legacy", label: "旧名称", text: "旧内容" }],
+  }, dataDir);
+  saveCalibrationState({ autoCalibratedBudget5h: 7_000_000 }, dataDir);
+  const calibration = fs.readFileSync(calibrationFilePath(dataDir), "utf8");
+  manage({ action: "add", code: "taken", label: "其他短语", text: "其他内容" });
+
+  const id = "custom-legacy";
+  const edit = { action: "update", id, label: " 新名称 ", text: " 新内容 " };
+  for (const [fields, expectedCode] of [
+    [{ code: " LEGACY " }, "legacy"],
+    [{ code: "" }, ""],
+    [{ code: " New_Code " }, "new_code"],
+    [{ code: null }, ""],
+    [{ code: "another" }, "another"],
+    [{}, ""],
+  ]) {
+    const result = manage({ ...edit, ...fields });
+    const expected = { id, code: expectedCode, label: "新名称", text: "新内容", builtin: false };
+    assert.deepEqual(result.structuredContent.quickPhrases.find((phrase) => phrase.id === id), expected);
+    assert.deepEqual(loadModeState(dataDir).customPhrases[0], expected);
+  }
+  const modeBefore = fs.readFileSync(modeFilePath(dataDir), "utf8");
+  for (const [fields, error] of [
+    [{ code: " Taken " }, /短码已被占用/],
+    [{ code: "SG" }, /短码已被占用/],
+    [{ code: "bad code" }, /短码仅支持/],
+    [{ label: "" }, /名称不能为空/],
+    [{ text: "" }, /提示词内容不能为空/],
+    [{ id: "builtin-sg" }, /内置短语无法编辑/],
+    [{ id: "custom-unknown" }, /未找到要编辑的短语/],
+    [{ id: "" }, /指定要编辑的短语/],
+  ]) {
+    const result = manage({ ...edit, ...fields });
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, error);
+  }
+  assert.equal(fs.readFileSync(modeFilePath(dataDir), "utf8"), modeBefore);
+  assert.equal(loadModeState(dataDir).mode, "codex-first");
+  assert.equal(fs.readFileSync(calibrationFilePath(dataDir), "utf8"), calibration);
+});
+
+test("MCP deletes a code-free phrase only by ID and preserves the other code-free phrase", (t) => {
+  const opts = usageFixture(t);
+  const handler = createRequestHandler(opts);
+  const manage = (args) => quickPhraseRequest(handler, args);
+  const first = manage({ action: "add", label: "第一条", text: "一" }).structuredContent.quickPhrases.at(-1);
+  const second = manage({ action: "add", label: "第二条", text: "二" }).structuredContent.quickPhrases.at(-1);
+  for (const args of [{ code: "" }, { code: null }, {}]) {
+    const result = manage({ action: "delete", ...args });
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /请指定要删除的短语 ID 或短码/);
+  }
+  const result = manage({ action: "delete", id: first.id });
+  assert.deepEqual(result.structuredContent.quickPhrases, [...DEFAULT_QUICK_PHRASES, second]);
+  assert.deepEqual(loadModeState(opts.dataDir).customPhrases, [second]);
 });
 
 test("mode state sanitizes saved and loaded custom phrases and caps additions at 20", (t) => {
@@ -776,14 +886,16 @@ test("mode state sanitizes saved and loaded custom phrases and caps additions at
   assert.deepEqual(loadModeState(dataDir).customPhrases, expected);
 });
 
-test("concurrent MCP processes preserve every custom phrase addition", async (t) => {
+test("concurrent MCP processes preserve custom phrase additions, edits, and mode writes", async (t) => {
   const { dataDir } = usageFixture(t);
   const source = `
-    import { addCustomPhrase, saveModeState } from "./mcp/quota_engine.mjs";
+    import { addCustomPhrase, saveModeState, updateCustomPhrase } from "./mcp/quota_engine.mjs";
     const [, dataDir, prefix] = process.argv;
     for (let i = 0; i < 5; i++) {
       const code = prefix + i;
-      addCustomPhrase({ code, label: code, text: code }, dataDir);
+      const state = addCustomPhrase({ code, label: code, text: code }, dataDir);
+      const { id } = state.customPhrases.find((phrase) => phrase.code === code);
+      updateCustomPhrase({ id, code: i % 2 ? "" : code, label: code, text: "Edited " + code }, dataDir);
       saveModeState({ mode: "quota-auto" }, dataDir);
     }
   `;
@@ -794,8 +906,12 @@ test("concurrent MCP processes preserve every custom phrase addition", async (t)
   ], { cwd: REPO_ROOT })));
   const state = loadModeState(dataDir);
   assert.equal(state.mode, "quota-auto");
-  assert.deepEqual(state.customPhrases.map(({ code }) => code).sort(), codes.flatMap((prefix) =>
-    Array.from({ length: 5 }, (_, i) => prefix + i)));
+  const phrases = state.customPhrases.map(({ label, code, text }) => [label, code, text]).sort();
+  assert.deepEqual(phrases, codes.flatMap((prefix) => Array.from({ length: 5 }, (_, i) => {
+    const label = prefix + i;
+    return [label, i % 2 ? "" : label, "Edited " + label];
+  })));
+  assert.equal(new Set(state.customPhrases.map(({ id }) => id)).size, 20);
 });
 
 test("mode state writes recover a lock abandoned by a local process", (t) => {
@@ -821,9 +937,10 @@ test("mode state writes recover a lock abandoned by a local process", (t) => {
 
 test("UI quick phrase actions read inputs before rendering and re-enable controls before the final render", () => {
   const src = fs.readFileSync(path.join(REPO_ROOT, "ui-src", "app.mjs"), "utf8");
-  for (const [name, action, inputs] of [
-    ["addQuickPhrase", "add", ["phrase-code", "phrase-label", "phrase-text"]],
-    ["deleteQuickPhrase", "delete", []],
+  const template = fs.readFileSync(path.join(REPO_ROOT, "ui-src", "template.html"), "utf8");
+  for (const [name, inputs] of [
+    ["saveQuickPhrase", ["phrase-code", "phrase-label", "phrase-text"]],
+    ["deleteQuickPhrase", []],
   ]) {
     const block = src.match(new RegExp(`async function ${name}\\([^\\n]*\\) \\{([\\s\\S]*?)\\n\\}`))?.[1];
     assert.ok(block, `${name} must exist`);
@@ -833,7 +950,134 @@ test("UI quick phrase actions read inputs before rendering and re-enable control
       const read = block.indexOf(`el("${input}").value`);
       assert.ok(read >= 0 && read < firstRender, `${name} must read ${input} before rendering`);
     }
-    assert.match(block, new RegExp(`name: "manage_quick_phrases",\\s*arguments: \\{ action: "${action}"`));
-    assert.match(block, /finally\s*\{\s*busy = false;\s*if \(nextSnap\) render\(nextSnap\);/);
+    assert.match(block, /name: "manage_quick_phrases"/);
+    assert.match(block, /finally\s*\{\s*busy = false;[\s\S]*?render\(nextSnap\);/);
   }
+  assert.match(src, /action: "update", id, code, label, text/);
+  assert.match(src, /async function syncHostContext\(/);
+  assert.equal([...src.matchAll(/app\.updateModelContext\(/g)].length, 1);
+  assert.match(src, /async function copyQuickPhrase\(\)[\s\S]*?navigator\.clipboard\.writeText/);
+  assert.equal([...src.matchAll(/navigator\.clipboard/g)].length, 1);
+  assert.match(src, /attachedPhraseId = null;\s*attachmentKey = null;\s*await syncHostContext\(nextSnap\);/);
+  assert.match(src, /窗口已刷新，等待下次调用采样/);
+  assert.doesNotMatch(src + template, /即将刷新后刷新/);
+  assert.doesNotMatch(src, /\$\{formatHours\([^\n]*?\)\}后刷新/);
+  assert.match(template, /id="manage-phrases-drawer"/);
+  assert.match(template, /id="phrase-form-error"[^>]+role="alert"/);
+  assert.doesNotMatch(template.match(/<input id="phrase-code"[^>]+>/)[0], /required/);
+});
+
+test("UI attaches a single-turn override, preserves mode notices, and only copies on request", async () => {
+  const src = fs.readFileSync(path.join(REPO_ROOT, "ui-src", "app.mjs"), "utf8");
+  const updates = [];
+  const clipboard = [];
+  const phrase = DEFAULT_QUICK_PHRASES[0];
+  const custom = { id: "custom-example", code: "", label: "无短码", text: "这次用 Gemini" };
+  let snapshot = { mode: "balanced", quickPhrases: [phrase, custom] };
+  let supportsContext = true;
+  let syncFails = false;
+  let previewSelections = 0;
+  const stubElement = {
+    children: [],
+    querySelector: () => null,
+    focus() {},
+  };
+  const app = vm.runInNewContext(src.slice(src.indexOf("const MODES"), src.indexOf("// Register handlers")) + `
+    currentSnapshot = initialSnapshot;
+    render = (snapshot) => { currentSnapshot = snapshot; };
+    renderQuickPhrases = () => {};
+    selectPhrasePreview = () => onSelectPreview();
+    showToast = () => {};
+    ({
+      attachQuickPhrase, clearQuickPhrase, copyQuickPhrase, deleteQuickPhrase, switchMode, syncHostContext,
+      phraseLabel,
+      confirm: (id) => { confirmingDeleteId = id; },
+      state: () => ({ attachedPhraseId, busy, previewPhrase }),
+    });
+  `, {
+    initialSnapshot: snapshot,
+    onSelectPreview: () => { previewSelections++; },
+    document: { getElementById: () => stubElement },
+    navigator: { clipboard: { writeText: async (text) => { clipboard.push(text); } } },
+    App: class {
+      getHostCapabilities() {
+        return supportsContext ? { updateModelContext: {} } : {};
+      }
+      async updateModelContext({ content }) {
+        if (syncFails) throw new Error("Host update failed");
+        updates.push(content.map(({ text }) => text));
+      }
+      async callServerTool({ name, arguments: args }) {
+        if (name === "set_collab_mode") snapshot = { ...snapshot, mode: args.mode };
+        if (name === "manage_quick_phrases" && args.action === "delete") {
+          snapshot = { ...snapshot, quickPhrases: snapshot.quickPhrases.filter(({ id }) => id !== args.id) };
+        }
+        return { structuredContent: snapshot };
+      }
+    },
+  });
+
+  await app.attachQuickPhrase(phrase);
+  assert.equal(snapshot.mode, "balanced");
+  assert.equal(updates.at(-1).length, 1);
+  assert.match(updates.at(-1)[0], /单次短语.*保持全局模式不变/);
+  const key = updates.at(-1)[0].match(/附着编号 ([^）]+)/)[1];
+  assert.ok(updates.at(-1)[0].endsWith(phrase.text));
+
+  await app.switchMode("codex-first");
+  assert.equal(snapshot.mode, "codex-first");
+  assert.equal(updates.at(-1).length, 2);
+  assert.match(updates.at(-1)[0], /已保存全局协作模式 codex-first/);
+  assert.ok(updates.at(-1)[1].includes(key));
+  assert.deepEqual(clipboard, []);
+  await app.copyQuickPhrase();
+  assert.deepEqual(clipboard, [phrase.text]);
+
+  await app.clearQuickPhrase();
+  assert.equal(updates.at(-1).length, 1);
+  assert.match(updates.at(-1)[0], /已保存全局协作模式 codex-first/);
+  await app.attachQuickPhrase(custom);
+  assert.equal(updates.at(-1).length, 2);
+  assert.match(updates.at(-1)[1], /本次以短语为准/);
+  await app.deleteQuickPhrase(custom);
+  assert.equal(app.state().attachedPhraseId, custom.id);
+  assert.ok(snapshot.quickPhrases.includes(custom));
+  app.confirm(custom.id);
+  syncFails = true;
+  await app.deleteQuickPhrase(custom);
+  assert.equal(app.state().attachedPhraseId, null);
+  assert.equal(app.state().previewPhrase, null);
+  assert.equal(app.state().busy, false);
+  assert.ok(!snapshot.quickPhrases.includes(custom));
+  syncFails = false;
+  await app.syncHostContext();
+  assert.equal(updates.at(-1).length, 1);
+
+  supportsContext = false;
+  const updateCount = updates.length;
+  await app.attachQuickPhrase(phrase);
+  assert.equal(app.state().attachedPhraseId, null);
+  assert.equal(app.state().previewPhrase, phrase);
+  assert.equal(previewSelections, 1);
+  assert.equal(updates.length, updateCount);
+  assert.deepEqual(clipboard, [phrase.text]);
+
+  assert.equal(app.phraseLabel(custom), "<span>无短码</span>");
+});
+
+test("UI quota rows format unknown and elapsed reset windows without overstating remaining quota", () => {
+  const src = fs.readFileSync(path.join(REPO_ROOT, "ui-src", "app.mjs"), "utf8");
+  const { formatReset, renderCodexWindow, renderGeminiWindow } = vm.runInNewContext(
+    src.slice(src.indexOf("const MODES"), src.indexOf("// Register handlers")) +
+    "\n({ formatReset, renderCodexWindow, renderGeminiWindow });",
+    { App: class {} },
+  );
+  for (const hours of [undefined, null, 0, -1, NaN]) assert.equal(formatReset(hours), "即将刷新");
+  assert.equal(formatReset(0.5), "30分钟后刷新");
+  const expired = renderCodexWindow("7d", { expired: true, usedPercent: 0, remainingPercent: 100 });
+  assert.match(expired, /窗口已刷新，等待下次调用采样/);
+  assert.doesNotMatch(expired, /100%|bar-track/);
+  const anchored = renderGeminiWindow("5h", { anchored: true, usedPercent: 20, remainingPercent: 80 });
+  assert.match(anchored, /即将刷新/);
+  assert.doesNotMatch(anchored, /即将刷新后刷新/);
 });

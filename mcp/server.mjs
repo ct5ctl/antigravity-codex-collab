@@ -22,6 +22,7 @@ import {
   saveModeState,
   setMode,
   syncAntigravityUsageAnchor,
+  updateCustomPhrase,
   validateUsageAnchorParams,
 } from "./quota_engine.mjs";
 
@@ -38,10 +39,10 @@ export const SUPPORTED_PROTOCOL_VERSIONS = [
   "2024-11-05",
 ];
 
-const QUICK_PHRASE_ACTIONS = ["add", "delete"];
+const QUICK_PHRASE_ACTIONS = ["add", "update", "delete"];
 const QUICK_PHRASE_FIELDS = {
   action: { type: "string", enum: QUICK_PHRASE_ACTIONS },
-  code: { type: "string" },
+  code: { type: ["string", "null"], description: "Optional shorthand. Leave blank to save without a code." },
   label: { type: "string" },
   text: { type: "string" },
   id: { type: "string" },
@@ -119,7 +120,7 @@ export function getToolDefinitions() {
     {
       name: "manage_quick_phrases",
       title: "Manage Quick Phrases",
-      description: "Add or delete a custom quick phrase in the collaboration control panel.",
+      description: "Add a quick phrase, edit a custom phrase by ID, or delete it by ID or non-empty code.",
       inputSchema: {
         type: "object",
         properties: QUICK_PHRASE_FIELDS,
@@ -330,13 +331,14 @@ export function createRequestHandler(options = {}) {
         if (name === "manage_quick_phrases") {
           const { action } = safeArgs;
           try {
-            for (const [key, value] of Object.entries(safeArgs)) {
-              if (!Object.hasOwn(QUICK_PHRASE_FIELDS, key)) throw new Error(`Unknown quick phrase field '${key}'.`);
-              if (typeof value !== "string") throw new Error(`Quick phrase field '${key}' must be a string.`);
+            for (const key of Object.keys(safeArgs)) {
+              if (!Object.hasOwn(QUICK_PHRASE_FIELDS, key)) throw new Error(`不支持的短语字段：${key}`);
             }
-            if (!QUICK_PHRASE_ACTIONS.includes(action)) throw new Error("Invalid action: expected add or delete.");
+            if (!QUICK_PHRASE_ACTIONS.includes(action)) throw new Error("请选择添加、编辑或删除短语");
             if (action === "add") {
               addCustomPhrase(safeArgs, dataDir);
+            } else if (action === "update") {
+              updateCustomPhrase(safeArgs, dataDir);
             } else {
               const by = Object.hasOwn(safeArgs, "id") ? "id" : "code";
               deleteCustomPhrase(safeArgs[by], dataDir, { by });
@@ -352,7 +354,7 @@ export function createRequestHandler(options = {}) {
             jsonrpc: "2.0",
             id,
             result: {
-              content: [{ type: "text", text: action === "add" ? "Quick phrase added." : "Quick phrase deleted." }],
+              content: [{ type: "text", text: { add: "已添加短语", update: "已保存修改", delete: "已删除短语" }[action] }],
               structuredContent: getDashboardSnapshot(snapshotOpts()),
             },
           };

@@ -3,322 +3,335 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Codex Collaboration Control Panel</title>
+  <title>Codex Collab</title>
   <style>
     :root {
-      --bg: var(--color-background-primary, #ffffff);
-      --bg2: var(--color-background-secondary, #f6f7f9);
-      --bg3: var(--color-background-tertiary, #eef0f4);
-      --fg: var(--color-text-primary, #17191c);
-      --fg2: var(--color-text-secondary, #5f6672);
-      --border: var(--color-border-primary, rgba(127, 134, 148, 0.24));
-      --accent: #3b82f6;
-      --teal: #0d9488;
-      --warn: #d97706;
-      --danger: #dc2626;
-      --ok: #16a34a;
-      --radius: 10px;
-      --font: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+      color-scheme: light;
+      --bg: var(--color-background-primary, light-dark(#f5f7fa, #13171e));
+      --surface: var(--color-background-secondary, light-dark(#fff, #1b222c));
+      --muted: var(--color-background-tertiary, light-dark(#e9eef4, #273140));
+      --fg: var(--color-text-primary, light-dark(#172231, #eef3fa));
+      --fg-muted: var(--color-text-secondary, light-dark(#4d5b6e, #b9c6d7));
+      --border: var(--color-border-primary, light-dark(#d6dee9, #394655));
+      --accent: light-dark(#2156a1, #94bfff);
+      --blue-bg: light-dark(#e8f0ff, #243754);
+      --blue-fg: light-dark(#194786, #bdd7ff);
+      --teal-bg: light-dark(#ddf4ed, #193b36);
+      --teal-fg: light-dark(#135449, #a6ead7);
+      --warn-bg: light-dark(#fff1d5, #402f19);
+      --warn-fg: light-dark(#784504, #ffdfa1);
+      --danger-bg: light-dark(#fde9e8, #49272d);
+      --danger-fg: light-dark(#8e282d, #ffbec4);
+      --bar-ok: light-dark(#24806d, #56bda4);
+      --bar-warn: light-dark(#a56716, #e6ad59);
+      --bar-danger: light-dark(#b84550, #ed8290);
+      --radius: 12px;
+    }
+    :root[data-theme="dark"] { color-scheme: dark; }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme]) { color-scheme: dark; }
     }
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
     body {
       margin: 0;
-      padding: 12px;
+      padding: 10px;
       background: var(--bg);
       color: var(--fg);
-      font-family: var(--font);
-      font-size: 13px;
-      line-height: 1.45;
+      font: 13px/1.45 var(--font-sans, system-ui, sans-serif);
     }
-    .wrap { max-width: 680px; margin: 0 auto; display: flex; flex-direction: column; gap: 10px; }
-    .header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-    .brand { display: flex; align-items: center; gap: 8px; font-weight: 650; font-size: 14px; }
-    .brand-dot {
-      width: 10px; height: 10px; border-radius: 50%;
-      background: linear-gradient(135deg, #2563eb, #0d9488);
-    }
-    .actions { display: flex; gap: 6px; }
-    .icon-btn {
-      border: 1px solid var(--border);
-      background: var(--bg2);
-      color: var(--fg);
-      border-radius: 7px;
-      padding: 4px 8px;
-      font-size: 12px;
-      cursor: pointer;
-    }
-    .icon-btn:hover { background: var(--bg3); }
-    .icon-btn:disabled { opacity: 0.5; cursor: default; }
-
-    .modes-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; }
-    @media (max-width: 360px) { .modes-grid { grid-template-columns: 1fr; } }
-    .mode-card {
-      text-align: left;
-      border: 1.5px solid var(--border);
-      background: var(--bg2);
-      color: var(--fg);
-      border-radius: var(--radius);
-      padding: 9px 10px;
-      cursor: pointer;
-      transition: border-color 0.12s ease, background 0.12s ease;
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    button, input, textarea, select { font: inherit; }
+    button, summary { cursor: pointer; }
+    button:disabled { opacity: 0.55; cursor: default; }
+    h1, h2, h3, p { margin: 0; }
+    .wrap { max-width: 640px; margin: 0 auto; display: grid; gap: 8px; }
+    .header, .card-head, .drawer-row, .preview-head, .manage-row, .bar-head {
       display: flex;
-      flex-direction: column;
-      gap: 3px;
-    }
-    .mode-card:hover { border-color: var(--accent); }
-    .mode-card.active {
-      border-color: var(--accent);
-      background: color-mix(in srgb, var(--accent) 10%, var(--bg2));
-      box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 25%, transparent);
-    }
-    .mode-top { display: flex; justify-content: space-between; align-items: center; }
-    .mode-title { font-weight: 650; font-size: 13px; }
-    .mode-dot { color: var(--accent); font-size: 11px; }
-    .mode-sub { font-size: 11px; color: var(--fg2); font-weight: 500; }
-    .mode-desc { font-size: 11px; color: var(--fg2); margin-top: 2px; line-height: 1.35; }
-
-    .card {
-      border: 1px solid var(--border);
-      background: var(--bg2);
-      border-radius: var(--radius);
-      padding: 10px 12px;
-      display: flex;
-      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
       gap: 8px;
     }
-    .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-    .card-title { font-weight: 650; font-size: 12.5px; }
-    .card-meta { font-size: 11px; color: var(--fg2); }
-
-    .phrases-grid { display: flex; flex-wrap: wrap; gap: 5px; }
-    .phrase-pill {
-      display: inline-flex;
-      align-items: stretch;
-      max-width: 100%;
+    .header { min-height: 32px; padding-inline: 2px; }
+    .brand { font-size: 15px; font-weight: 700; }
+    .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+    .icon-btn {
+      min-height: 28px;
       border: 1px solid var(--border);
-      border-radius: 999px;
-      background: var(--bg);
+      border-radius: 7px;
+      padding: 3px 7px;
+      background: var(--surface);
+      color: var(--fg);
+      font-size: 12px;
+      white-space: nowrap;
     }
-    .phrase-pill:hover, .phrase-pill.active { border-color: var(--accent); }
-    .phrase-pill.active { background: color-mix(in srgb, var(--accent) 10%, var(--bg)); }
-    .phrase-pill button {
-      border: 0;
-      border-radius: inherit;
+    .icon-btn:hover:not(:disabled) { background: var(--muted); }
+    .icon-btn[aria-expanded="true"], .primary-btn {
+      border-color: var(--accent);
+      background: var(--blue-bg);
+      color: var(--blue-fg);
+    }
+    .danger-btn { background: var(--danger-bg); color: var(--danger-fg); }
+    .danger-btn:hover:not(:disabled) { background: var(--surface); }
+    .card {
+      min-width: 0;
+      display: grid;
+      gap: 8px;
+      padding: 9px 10px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--surface);
+    }
+    .card-head { flex-wrap: wrap; gap: 4px 8px; }
+    .card-title { font-size: 13px; font-weight: 700; }
+    .card-meta, .details, .bar-sub, .mode-desc, .rec-tier, .phrase-hint { color: var(--fg-muted); font-size: 11px; }
+    .modes-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 3px;
+      padding: 3px;
+      background: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .mode-tab {
+      min-height: 29px;
+      border: 1px solid transparent;
+      border-radius: 7px;
       background: transparent;
       color: var(--fg);
-      font: inherit;
-      font-size: 11px;
-      cursor: pointer;
+      font-size: 12px;
+      font-weight: 650;
+      white-space: nowrap;
     }
-    .phrase-pill button:disabled { opacity: 0.5; cursor: default; }
-    .phrase-attach { display: flex; align-items: center; gap: 5px; padding: 3px 7px; min-width: 0; text-align: left; }
-    .phrase-attach span { overflow-wrap: anywhere; }
-    .phrase-attach code { background: var(--bg3); color: var(--fg2); border-radius: 4px; padding: 0 4px; }
-    .phrase-delete { padding: 0 7px 0 3px; }
-    .phrase-delete:hover:not(:disabled) { color: var(--danger); }
-    .phrase-preview { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
-    .phrase-form:not([hidden]) { display: grid; gap: 6px; }
-    .phrase-form-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 6px; }
-    .phrase-form input, .phrase-form textarea {
-      width: 100%;
+    .mode-tab:hover:not(:disabled) { border-color: var(--accent); }
+    .mode-tab[aria-pressed="true"] {
+      border-color: var(--accent);
+      background: var(--blue-bg);
+      color: var(--blue-fg);
+    }
+    .mode-desc { white-space: nowrap; }
+    .routing { display: grid; justify-items: start; gap: 4px; }
+    .pill {
+      border-radius: 999px;
+      padding: 2px 7px;
+      font-size: 11px;
+      font-weight: 650;
+    }
+    .badge-info { background: var(--blue-bg); color: var(--blue-fg); }
+    .badge-teal { background: var(--teal-bg); color: var(--teal-fg); }
+    .badge-warn { background: var(--warn-bg); color: var(--warn-fg); }
+    .badge-danger, .warn-line, .form-error { background: var(--danger-bg); color: var(--danger-fg); }
+    .rec-reason { font-size: 12px; overflow-wrap: anywhere; }
+
+    .phrases-grid, .chips { display: flex; flex-wrap: wrap; gap: 5px; }
+    .phrase-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      max-width: 100%;
+      min-height: 28px;
+      padding: 3px 8px;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      background: var(--surface);
+      color: var(--fg);
+      font-size: 11px;
+      text-align: left;
+      overflow-wrap: anywhere;
+    }
+    .phrase-pill:hover:not(:disabled), .phrase-pill[aria-pressed="true"] { border-color: var(--accent); }
+    .phrase-pill[aria-pressed="true"] { background: var(--blue-bg); color: var(--blue-fg); }
+    .phrase-code {
+      padding: 0 4px;
+      border-radius: 4px;
+      background: var(--muted);
+      color: var(--fg-muted);
+      font: 11px/1.5 var(--font-mono, monospace);
+      flex-shrink: 0;
+    }
+    .preview-box {
+      display: grid;
+      gap: 5px;
+      padding: 6px 7px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--blue-bg);
+      color: var(--blue-fg);
+    }
+    .preview-head { flex-wrap: wrap; gap: 4px; }
+    .preview-status { font-size: 11px; font-weight: 650; }
+    .phrase-preview { font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+    .phrase-form, .manage-drawer { display: grid; gap: 7px; padding-top: 8px; border-top: 1px solid var(--border); }
+    .phrase-form label, .usage-sync-fields label { display: grid; gap: 3px; font-size: 12px; }
+    .phrase-form input, .phrase-form textarea, .usage-sync-fields input, select {
+      min-height: 28px;
       min-width: 0;
+      max-width: 100%;
       border: 1px solid var(--border);
       border-radius: 6px;
       padding: 4px 6px;
       background: var(--bg);
       color: var(--fg);
-      font: inherit;
-    }
-    .phrase-form textarea { resize: vertical; }
-    .phrase-form .icon-btn { justify-self: end; }
-
-    .pill {
-      display: inline-block;
-      padding: 2px 8px;
-      border-radius: 999px;
-      font-size: 11px;
-      font-weight: 600;
-    }
-    .badge-info { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
-    .badge-teal { background: color-mix(in srgb, var(--teal) 18%, transparent); color: var(--teal); }
-    .badge-blue { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); }
-    .badge-warn { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
-    .badge-danger { background: color-mix(in srgb, var(--danger) 18%, transparent); color: var(--danger); }
-
-    .rec-reason { font-size: 12px; color: var(--fg); }
-    .rec-tier { font-size: 11px; color: var(--fg2); }
-
-    .bar-row { display: flex; flex-direction: column; gap: 4px; }
-    .bar-head { display: flex; justify-content: space-between; font-size: 12px; }
-    .bar-label { color: var(--fg); font-weight: 500; }
-    .bar-val { font-weight: 650; font-variant-numeric: tabular-nums; }
-    .bar-track {
-      height: 7px;
-      border-radius: 999px;
-      background: var(--bg3);
-      overflow: hidden;
-    }
-    .bar-fill { height: 100%; border-radius: 999px; transition: width 0.25s ease; }
-    .bar-ok { background: var(--ok); }
-    .bar-warn { background: var(--warn); }
-    .bar-danger { background: var(--danger); }
-    .bar-sub { font-size: 11px; color: var(--fg2); }
-
-    .chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 2px; }
-    .chip {
-      font-size: 10.5px;
-      padding: 2px 6px;
-      border-radius: 6px;
-      background: var(--bg3);
-      color: var(--fg2);
-    }
-    .warn-line { font-size: 11.5px; color: var(--danger); font-weight: 500; }
-    .empty-note { font-size: 12px; color: var(--fg2); }
-    .footnote { font-size: 10.5px; color: var(--fg2); opacity: 0.9; }
-
-    .drawer {
-      display: none;
-      border: 1px dashed var(--border);
-      background: var(--bg2);
-      border-radius: var(--radius);
-      padding: 10px 12px;
-      gap: 8px;
-      flex-direction: column;
-    }
-    .drawer.open { display: flex; }
-    .drawer-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
-    select, .usage-sync input {
-      background: var(--bg);
-      color: var(--fg);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 4px 8px;
       font-size: 12px;
     }
-    .usage-sync {
-      display: grid;
-      gap: 6px;
-      padding: 8px 0;
-      border-block: 1px solid var(--border);
-    }
-    .usage-sync-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 8px; }
-    .usage-sync-fields label {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 4px;
-      font-size: 11px;
-    }
-    .usage-sync input { flex: 1 1 60px; width: 100%; min-width: 0; padding: 4px 6px; }
-    .usage-sync-action button { flex-shrink: 0; }
+    .phrase-form textarea { width: 100%; resize: vertical; }
+    .phrase-form .actions { justify-content: flex-end; }
+    .form-error, .warn-line { border-radius: 6px; padding: 4px 6px; font-size: 11px; }
+    .manage-list { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; }
+    .manage-row { padding: 5px 6px; border-radius: 8px; background: var(--bg); }
+    .manage-row .actions { flex: 0 0 auto; }
+    .manage-label { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; min-width: 0; overflow-wrap: anywhere; }
+    .manage-label .phrase-code { max-width: 100%; flex-shrink: 1; }
 
+    .quota-rows, .details-body, .usage-sync, .settings-group { display: grid; gap: 6px; }
+    .bar-row { display: grid; gap: 3px; }
+    .bar-head { font-size: 12px; }
+    .bar-label { font-weight: 650; }
+    .bar-val { font-weight: 650; font-variant-numeric: tabular-nums; }
+    .bar-track { height: 5px; border-radius: 999px; overflow: hidden; background: var(--muted); }
+    .bar-fill { height: 100%; border-radius: inherit; }
+    .bar-ok { background: var(--bar-ok); }
+    .bar-warn { background: var(--bar-warn); }
+    .bar-danger { background: var(--bar-danger); }
+    .details { border-top: 1px solid var(--border); padding-top: 4px; }
+    .details summary { width: fit-content; min-height: 22px; font-weight: 600; }
+    .details-body { padding-top: 3px; }
+    .chip { padding: 2px 5px; border-radius: 5px; background: var(--muted); overflow-wrap: anywhere; }
+    .empty-note { color: var(--fg-muted); font-size: 12px; }
+    .settings-group + .settings-group { padding-top: 7px; border-top: 1px solid var(--border); }
+    .usage-sync-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px; }
+    .usage-sync .icon-btn { justify-self: end; }
     .toast {
       position: fixed;
+      right: 10px;
       bottom: 10px;
-      right: 12px;
+      max-width: calc(100% - 20px);
+      border-radius: 8px;
+      padding: 5px 9px;
       background: var(--fg);
       color: var(--bg);
-      padding: 5px 10px;
-      border-radius: 8px;
-      font-size: 11.5px;
+      font-size: 12px;
       opacity: 0;
       pointer-events: none;
-      transition: opacity 0.18s ease;
     }
-    .toast.show { opacity: 0.94; }
+    .toast.show { opacity: 1; }
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <div class="header">
-      <div class="brand">
-        <span class="brand-dot"></span>
-        <span>Codex Collaboration</span>
-      </div>
+  <main class="wrap">
+    <header class="header">
+      <h1 class="brand">Codex Collab</h1>
       <div class="actions">
         <button type="button" id="refresh-btn" class="icon-btn">刷新</button>
-        <button type="button" id="settings-btn" class="icon-btn" title="基准设置">⚙</button>
+        <button type="button" id="settings-btn" class="icon-btn" title="额度设置" aria-label="额度设置" aria-controls="settings-drawer" aria-expanded="false">⚙</button>
       </div>
-    </div>
+    </header>
 
-    <div id="settings-drawer" class="drawer">
-      <div class="drawer-row">
-        <span>Antigravity 套餐参考基准</span>
-        <select id="plan-select">
-          <option value="free">Free</option>
-          <option value="pro">Google AI Pro</option>
-          <option value="ultra">Google AI Ultra</option>
-        </select>
-      </div>
-      <section class="usage-sync" aria-labelledby="usage-sync-title">
-        <div id="usage-sync-title" class="card-title">对齐官方 Usage（Gemini 池）</div>
-        <div class="usage-sync-fields">
-          <label>5h 剩余(%) <input id="sync-rem-5h" type="number" min="0" max="100" step="any" placeholder="52"></label>
-          <label>距刷新 <input id="sync-reset-5h" type="text" aria-label="5h 距刷新" placeholder="3h 29m"></label>
-        </div>
-        <div class="usage-sync-fields">
-          <label>7d 剩余(%) <input id="sync-rem-7d" type="number" min="0" max="100" step="any" placeholder="50"></label>
-          <label>距刷新 <input id="sync-reset-7d" type="text" aria-label="7d 距刷新" placeholder="6d 5h"></label>
-        </div>
-        <div class="drawer-row usage-sync-action">
-          <span class="card-meta">照抄 Antigravity 右下角 Usage 即可（可只填一项）</span>
-          <button type="button" id="sync-usage-btn" class="icon-btn">立即对齐</button>
+    <div id="settings-drawer" class="card" hidden>
+      <section class="settings-group">
+        <div class="drawer-row">
+          <label for="plan-select" class="card-title">套餐基准</label>
+          <select id="plan-select">
+            <option value="free">Free</option>
+            <option value="pro">Google AI Pro</option>
+            <option value="ultra">Google AI Ultra</option>
+          </select>
         </div>
       </section>
-      <div class="drawer-row">
-        <span class="card-meta">遇到限流时 Stop Hook 会自动反推校准上限</span>
-        <button type="button" id="reset-cal-btn" class="icon-btn">重置自校准</button>
-      </div>
+      <section class="settings-group usage-sync" aria-labelledby="usage-sync-title">
+        <h2 id="usage-sync-title" class="card-title">对齐官方 Usage</h2>
+        <p class="card-meta">填写 Gemini 池的 5h、7d 或两项。每项都需同时填剩余百分比与倒计时。</p>
+        <div class="usage-sync-fields">
+          <label>5h 剩余（%） <input id="sync-rem-5h" type="number" min="0" max="100" step="any" placeholder="52"></label>
+          <label>5h 倒计时 <input id="sync-reset-5h" type="text" placeholder="3h 29m"></label>
+          <label>7d 剩余（%） <input id="sync-rem-7d" type="number" min="0" max="100" step="any" placeholder="50"></label>
+          <label>7d 倒计时 <input id="sync-reset-7d" type="text" placeholder="6d 5h"></label>
+        </div>
+        <button type="button" id="sync-usage-btn" class="icon-btn">立即对齐</button>
+      </section>
+      <section class="settings-group" aria-labelledby="reset-cal-title">
+        <div class="drawer-row">
+          <div>
+            <h2 id="reset-cal-title" class="card-title">重置校准</h2>
+            <p class="card-meta">清除自校准与官方对齐。</p>
+          </div>
+          <button type="button" id="reset-cal-btn" class="icon-btn">重置</button>
+        </div>
+      </section>
     </div>
 
-    <div id="modes-grid" class="modes-grid"></div>
+    <section class="card" aria-label="协作模式与当前路由建议">
+      <div id="modes-grid" class="modes-grid" role="group" aria-label="协作模式"></div>
+      <p id="mode-desc" class="mode-desc"></p>
+      <div class="routing" aria-live="polite">
+        <span id="rec-badge" class="pill badge-info">加载中…</span>
+        <p id="rec-reason" class="rec-reason">正在读取本地额度。</p>
+        <p id="rec-tier" class="rec-tier"></p>
+      </div>
+    </section>
 
     <section class="card" aria-labelledby="quick-phrases-title">
       <div class="card-head">
-        <span id="quick-phrases-title" class="card-title">快捷短语</span>
+        <h2 id="quick-phrases-title" class="card-title">快捷短语</h2>
         <div class="actions">
-          <button type="button" id="clear-phrase-btn" class="icon-btn" hidden>清空附着</button>
-          <button type="button" id="toggle-add-phrase-btn" class="icon-btn" aria-controls="add-phrase-form" aria-expanded="false">+ 添加</button>
+          <button type="button" id="clear-phrase-btn" class="icon-btn" hidden>清空</button>
+          <button type="button" id="toggle-manage-phrases-btn" class="icon-btn" aria-controls="manage-phrases-drawer" aria-expanded="false" hidden>管理</button>
+          <button type="button" id="toggle-add-phrase-btn" class="icon-btn" aria-controls="add-phrase-form" aria-expanded="false" disabled>+ 添加</button>
         </div>
       </div>
       <div id="phrases-grid" class="phrases-grid"></div>
-      <p id="phrase-preview" class="phrase-preview card-meta" aria-live="polite">点击短语将自动附着到下一条对话输入并复制</p>
-      <form id="add-phrase-form" class="phrase-form" hidden>
-        <div class="phrase-form-fields">
-          <input type="text" id="phrase-code" aria-label="短码" placeholder="短码如 bg" maxlength="16" required>
-          <input type="text" id="phrase-label" aria-label="名称" placeholder="名称如 查Bug" maxlength="24" required>
+      <p id="phrase-hint" class="phrase-hint"></p>
+      <div id="phrase-preview-box" class="preview-box" hidden>
+        <div class="preview-head">
+          <p id="phrase-preview-status" class="preview-status" aria-live="polite"></p>
+          <div class="actions">
+            <button type="button" id="copy-phrase-btn" class="icon-btn">复制</button>
+            <button type="button" id="cancel-preview-btn" class="icon-btn">取消</button>
+          </div>
         </div>
-        <textarea id="phrase-text" aria-label="快捷提示词内容" rows="2" placeholder="输入快捷提示词内容..." maxlength="600" required></textarea>
-        <button type="submit" id="save-phrase-btn" class="icon-btn">保存短语</button>
+        <p id="phrase-preview" class="phrase-preview" tabindex="-1"></p>
+      </div>
+      <div id="manage-phrases-drawer" class="manage-drawer" hidden>
+        <ul id="manage-phrases-list" class="manage-list" aria-label="自定义短语"></ul>
+      </div>
+      <form id="add-phrase-form" class="phrase-form" novalidate hidden>
+        <label for="phrase-label">名称 *<input id="phrase-label" type="text" maxlength="24" required></label>
+        <label for="phrase-text">提示词内容 *<textarea id="phrase-text" rows="3" maxlength="600" required></textarea></label>
+        <label for="phrase-code">短码（可选，留空则不绑定）<input id="phrase-code" type="text" maxlength="16" placeholder="如 bg" autocapitalize="off" spellcheck="false"></label>
+        <p id="phrase-form-error" class="form-error" role="alert" hidden></p>
+        <div class="actions">
+          <button type="button" id="cancel-phrase-form-btn" class="icon-btn">取消</button>
+          <button type="submit" id="save-phrase-btn" class="icon-btn primary-btn">保存短语</button>
+        </div>
       </form>
     </section>
 
-    <div class="card">
+    <section class="card" aria-labelledby="codex-title">
       <div class="card-head">
-        <span class="card-title">当前路由建议</span>
-        <span id="rec-badge" class="pill badge-info">加载中...</span>
+        <h2 id="codex-title" class="card-title">OpenAI Codex</h2>
+        <span id="codex-meta" class="card-meta"></span>
       </div>
-      <div id="rec-reason" class="rec-reason">正在读取双边本地额度状态...</div>
-      <div id="rec-tier" class="rec-tier"></div>
-    </div>
+      <div id="codex-body" class="quota-rows"><p class="empty-note">读取中…</p></div>
+      <details id="codex-details" class="details" hidden>
+        <summary>查看采样来源</summary>
+        <p id="codex-source" class="details-body"></p>
+      </details>
+    </section>
 
-    <div class="card">
+    <section class="card" aria-labelledby="ag-title">
       <div class="card-head">
-        <span class="card-title">OpenAI Codex 实时限额</span>
-        <span id="codex-meta" class="card-meta">—</span>
+        <h2 id="ag-title" class="card-title">Google Antigravity</h2>
+        <span id="ag-meta" class="card-meta"></span>
       </div>
-      <div id="codex-body"><div class="empty-note">读取中...</div></div>
-    </div>
-
-    <div class="card">
-      <div class="card-head">
-        <span class="card-title">Google Antigravity 自动负载追踪</span>
-        <span id="ag-meta" class="card-meta">—</span>
-      </div>
-      <div id="ag-body"><div class="empty-note">读取中...</div></div>
-    </div>
-  </div>
-  <div id="toast" class="toast"></div>
+      <div id="ag-body" class="quota-rows"><p class="empty-note">读取中…</p></div>
+      <details class="details" id="ag-details" hidden>
+        <summary>查看模型明细</summary>
+        <div id="ag-breakdown" class="details-body"></div>
+      </details>
+    </section>
+  </main>
+  <div id="toast" class="toast" role="status"></div>
   <script type="module">
 /* __INLINE_BUNDLE__ */
   </script>
