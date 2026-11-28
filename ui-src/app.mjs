@@ -29,6 +29,8 @@ let currentSnapshot = null;
 let busy = false;
 let settingsOpen = false;
 let toastTimer = null;
+let attachedPhraseId = null;
+let previewPhrase = null;
 
 const app = new App({ name: "Codex Collab", version: "1.2.0" }, {});
 
@@ -99,6 +101,8 @@ function render(snap) {
   modesGrid.querySelectorAll(".mode-card").forEach((btn) => {
     btn.addEventListener("click", () => switchMode(btn.getAttribute("data-mode")));
   });
+
+  renderQuickPhrases(snap.quickPhrases || []);
 
   // Recommendation banner
   const rec = snap.recommendation || {};
@@ -214,6 +218,178 @@ function renderBarRow(title, usedPct, rightText, subText) {
   `;
 }
 
+function renderQuickPhrases(phrases) {
+  const grid = el("phrases-grid");
+  const disabled = busy ? "disabled" : "";
+  grid.innerHTML = phrases.map((phrase) => {
+    const attached = phrase.id === attachedPhraseId;
+    const label = escapeHtml(phrase.label);
+    return `
+      <div class="phrase-pill ${attached ? "active" : ""}">
+        <button type="button" class="phrase-attach" aria-pressed="${attached}" ${disabled}>
+          <code>${escapeHtml(phrase.code)}</code><span>${label}</span>
+        </button>
+        ${phrase.builtin ? "" : `<button type="button" class="phrase-delete" aria-label="删除 ${label}" ${disabled}>×</button>`}
+      </div>
+    `;
+  }).join("");
+  grid.querySelectorAll(".phrase-pill").forEach((pill, index) => {
+    const phrase = phrases[index];
+    pill.querySelector(".phrase-attach").addEventListener("click", () => attachQuickPhrase(phrase));
+    pill.querySelector(".phrase-delete")?.addEventListener("click", (event) => {
+      event.stopPropagation();
+      deleteQuickPhrase(phrase);
+    });
+  });
+
+  el("phrase-preview").innerHTML = escapeHtml(previewPhrase?.text || "点击短语将自动附着到下一条对话输入并复制");
+  const clearButton = el("clear-phrase-btn");
+  clearButton.hidden = attachedPhraseId === null;
+  clearButton.disabled = busy;
+  el("toggle-add-phrase-btn").disabled = busy;
+  for (const control of el("add-phrase-form").elements) control.disabled = busy;
+}
+
+function selectPhrasePreview() {
+  const selection = window.getSelection();
+  if (!selection) return;
+  const range = document.createRange();
+  range.selectNodeContents(el("phrase-preview"));
+  selection.removeAllRanges();
+  selection.addRange(range);
+}
+
+async function attachQuickPhrase(phrase) {
+  if (busy) return;
+  if (attachedPhraseId === phrase.id) {
+    await clearQuickPhrase();
+    return;
+  }
+  busy = true;
+  render(currentSnapshot);
+  let copied = false;
+  let selectPreview = false;
+  try {
+    try {
+      const write = navigator.clipboard?.writeText?.(phrase.text);
+      if (write) {
+        await write;
+        copied = true;
+      }
+    } catch {
+      // Clipboard access can be blocked by the host sandbox.
+    }
+    if (app.getHostCapabilities?.()?.updateModelContext) {
+      await app.updateModelContext({ content: [{ type: "text", text: phrase.text }] });
+      attachedPhraseId = phrase.id;
+      previewPhrase = phrase;
+      showToast(`已附着「${phrase.code} ${phrase.label}」到下条输入${copied ? "（已复制）" : ""}`);
+    } else {
+      previewPhrase = phrase;
+      selectPreview = true;
+      showToast(copied ? `已复制「${phrase.code}」（或从下方预览复制）` : `请从下方预览复制「${phrase.code}」`);
+    }
+  } catch (err) {
+    if (attachedPhraseId === null) {
+      previewPhrase = phrase;
+      selectPreview = true;
+    }
+    showToast(`附着失败：${err?.message || err}`);
+  } finally {
+    busy = false;
+    render(currentSnapshot);
+    if (selectPreview) selectPhrasePreview();
+  }
+}
+
+async function clearQuickPhraseContext() {
+  if (app.getHostCapabilities?.()?.updateModelContext) {
+    await app.updateModelContext({ content: [] });
+  }
+  attachedPhraseId = null;
+  previewPhrase = null;
+}
+
+async function clearQuickPhrase() {
+  if (busy || attachedPhraseId === null) return;
+  busy = true;
+  render(currentSnapshot);
+  try {
+    await clearQuickPhraseContext();
+    showToast("已取消附着");
+  } catch (err) {
+    showToast(`取消附着失败：${err?.message || err}`);
+  } finally {
+    busy = false;
+    render(currentSnapshot);
+  }
+}
+
+function setAddPhraseFormOpen(open) {
+  el("add-phrase-form").hidden = !open;
+  el("toggle-add-phrase-btn").setAttribute("aria-expanded", String(open));
+  if (open) el("phrase-code").focus();
+}
+
+async function addQuickPhrase() {
+  if (busy) return;
+  const code = el("phrase-code").value;
+  const label = el("phrase-label").value;
+  const text = el("phrase-text").value;
+  busy = true;
+  if (currentSnapshot) render(currentSnapshot);
+  let nextSnap = currentSnapshot;
+  try {
+    const res = await app.callServerTool({
+      name: "manage_quick_phrases",
+      arguments: { action: "add", code, label, text },
+    });
+    if (res?.isError || !res?.structuredContent) {
+      showToast(`保存失败：${res?.content?.[0]?.text || "未返回短语列表"}`);
+      return;
+    }
+    nextSnap = res.structuredContent;
+    el("add-phrase-form").reset();
+    setAddPhraseFormOpen(false);
+    showToast("已保存短语");
+  } catch (err) {
+    showToast(`保存失败：${err?.message || err}`);
+  } finally {
+    busy = false;
+    if (nextSnap) render(nextSnap);
+  }
+}
+
+async function deleteQuickPhrase(phrase) {
+  if (busy) return;
+  busy = true;
+  if (currentSnapshot) render(currentSnapshot);
+  let nextSnap = currentSnapshot;
+  try {
+    const res = await app.callServerTool({
+      name: "manage_quick_phrases",
+      arguments: { action: "delete", id: phrase.id },
+    });
+    if (res?.isError || !res?.structuredContent) {
+      showToast(`删除失败：${res?.content?.[0]?.text || "未返回短语列表"}`);
+      return;
+    }
+    nextSnap = res.structuredContent;
+    if (attachedPhraseId === phrase.id) {
+      await clearQuickPhraseContext();
+    } else if (previewPhrase?.id === phrase.id) {
+      previewPhrase = null;
+    }
+    showToast("已删除短语");
+  } catch (err) {
+    const message = nextSnap !== currentSnapshot ? "短语已删除，取消附着失败" : "删除失败";
+    showToast(`${message}：${err?.message || err}`);
+  } finally {
+    busy = false;
+    if (nextSnap) render(nextSnap);
+  }
+}
+
 async function switchMode(mode) {
   if (!mode || busy) return;
   busy = true;
@@ -230,14 +406,14 @@ async function switchMode(mode) {
       const caps = app.getHostCapabilities?.() || {};
       if (caps.updateModelContext) {
         const rec = res.structuredContent.recommendation || {};
-        await app.updateModelContext({
-          content: [
-            {
-              type: "text",
-              text: `[codex-collab] Active collaboration mode switched to "${mode}" (effectiveStrategy=${rec.effectiveStrategy}, thinDispatch=${Boolean(rec.thinDispatch)}). Follow this mode immediately.`,
-            },
-          ],
-        });
+        const content = [{
+          type: "text",
+          text: `[codex-collab] Active collaboration mode switched to "${mode}" (effectiveStrategy=${rec.effectiveStrategy}, thinDispatch=${Boolean(rec.thinDispatch)}). Follow this mode immediately.`,
+        }];
+        if (attachedPhraseId && previewPhrase?.id === attachedPhraseId) {
+          content.push({ type: "text", text: previewPhrase.text });
+        }
+        await app.updateModelContext({ content });
       }
     }
   } catch (err) {
@@ -366,6 +542,14 @@ async function syncUsage() {
 
 function wireStaticControls() {
   el("refresh-btn").addEventListener("click", refreshSnapshot);
+  el("clear-phrase-btn").addEventListener("click", clearQuickPhrase);
+  el("toggle-add-phrase-btn").addEventListener("click", () => {
+    setAddPhraseFormOpen(el("add-phrase-form").hidden);
+  });
+  el("add-phrase-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    addQuickPhrase();
+  });
   el("settings-btn").addEventListener("click", () => {
     settingsOpen = !settingsOpen;
     el("settings-drawer").classList.toggle("open", settingsOpen);

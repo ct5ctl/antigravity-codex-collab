@@ -90,6 +90,48 @@
     .card-title { font-weight: 650; font-size: 12.5px; }
     .card-meta { font-size: 11px; color: var(--fg2); }
 
+    .phrases-grid { display: flex; flex-wrap: wrap; gap: 5px; }
+    .phrase-pill {
+      display: inline-flex;
+      align-items: stretch;
+      max-width: 100%;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      background: var(--bg);
+    }
+    .phrase-pill:hover, .phrase-pill.active { border-color: var(--accent); }
+    .phrase-pill.active { background: color-mix(in srgb, var(--accent) 10%, var(--bg)); }
+    .phrase-pill button {
+      border: 0;
+      border-radius: inherit;
+      background: transparent;
+      color: var(--fg);
+      font: inherit;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .phrase-pill button:disabled { opacity: 0.5; cursor: default; }
+    .phrase-attach { display: flex; align-items: center; gap: 5px; padding: 3px 7px; min-width: 0; text-align: left; }
+    .phrase-attach span { overflow-wrap: anywhere; }
+    .phrase-attach code { background: var(--bg3); color: var(--fg2); border-radius: 4px; padding: 0 4px; }
+    .phrase-delete { padding: 0 7px 0 3px; }
+    .phrase-delete:hover:not(:disabled) { color: var(--danger); }
+    .phrase-preview { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+    .phrase-form:not([hidden]) { display: grid; gap: 6px; }
+    .phrase-form-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 6px; }
+    .phrase-form input, .phrase-form textarea {
+      width: 100%;
+      min-width: 0;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 6px;
+      background: var(--bg);
+      color: var(--fg);
+      font: inherit;
+    }
+    .phrase-form textarea { resize: vertical; }
+    .phrase-form .icon-btn { justify-self: end; }
+
     .pill {
       display: inline-block;
       padding: 2px 8px;
@@ -230,6 +272,26 @@
     </div>
 
     <div id="modes-grid" class="modes-grid"></div>
+
+    <section class="card" aria-labelledby="quick-phrases-title">
+      <div class="card-head">
+        <span id="quick-phrases-title" class="card-title">快捷短语</span>
+        <div class="actions">
+          <button type="button" id="clear-phrase-btn" class="icon-btn" hidden>清空附着</button>
+          <button type="button" id="toggle-add-phrase-btn" class="icon-btn" aria-controls="add-phrase-form" aria-expanded="false">+ 添加</button>
+        </div>
+      </div>
+      <div id="phrases-grid" class="phrases-grid"></div>
+      <p id="phrase-preview" class="phrase-preview card-meta" aria-live="polite">点击短语将自动附着到下一条对话输入并复制</p>
+      <form id="add-phrase-form" class="phrase-form" hidden>
+        <div class="phrase-form-fields">
+          <input type="text" id="phrase-code" aria-label="短码" placeholder="短码如 bg" maxlength="16" required>
+          <input type="text" id="phrase-label" aria-label="名称" placeholder="名称如 查Bug" maxlength="24" required>
+        </div>
+        <textarea id="phrase-text" aria-label="快捷提示词内容" rows="2" placeholder="输入快捷提示词内容..." maxlength="600" required></textarea>
+        <button type="submit" id="save-phrase-btn" class="icon-btn">保存短语</button>
+      </form>
+    </section>
 
     <div class="card">
       <div class="card-head">

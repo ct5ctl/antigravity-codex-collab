@@ -11,7 +11,9 @@ import { fileURLToPath } from "node:url";
 import {
   PLAN_BASELINES,
   VALID_MODES,
+  addCustomPhrase,
   defaultDataDir,
+  deleteCustomPhrase,
   formatSnapshotSummaryText,
   getDashboardSnapshot,
   isValidPlan,
@@ -28,12 +30,22 @@ const __dirname = path.dirname(__filename);
 const PLUGIN_ROOT = path.resolve(__dirname, "..");
 
 export const DASHBOARD_URI = "ui://codex-collab/dashboard.html";
+const DASHBOARD_META = { ui: { prefersBorder: false, permissions: { clipboardWrite: {} } } };
 export const SUPPORTED_PROTOCOL_VERSIONS = [
   "2025-11-25",
   "2025-06-18",
   "2025-03-26",
   "2024-11-05",
 ];
+
+const QUICK_PHRASE_ACTIONS = ["add", "delete"];
+const QUICK_PHRASE_FIELDS = {
+  action: { type: "string", enum: QUICK_PHRASE_ACTIONS },
+  code: { type: "string" },
+  label: { type: "string" },
+  text: { type: "string" },
+  id: { type: "string" },
+};
 
 function parseDataDirArg(argv) {
   for (let i = 0; i < argv.length; i++) {
@@ -103,6 +115,18 @@ export function getToolDefinitions() {
         required: ["mode"],
         additionalProperties: false,
       },
+    },
+    {
+      name: "manage_quick_phrases",
+      title: "Manage Quick Phrases",
+      description: "Add or delete a custom quick phrase in the collaboration control panel.",
+      inputSchema: {
+        type: "object",
+        properties: QUICK_PHRASE_FIELDS,
+        required: ["action"],
+        additionalProperties: false,
+      },
+      _meta: { ui: { visibility: ["app"] } },
     },
     {
       name: "update_quota_settings",
@@ -194,7 +218,7 @@ export function createRequestHandler(options = {}) {
                 name: "Codex Collaboration Control Panel",
                 description: "Interactive 3-mode switcher and dual-side quota telemetry dashboard.",
                 mimeType: "text/html;profile=mcp-app",
-                _meta: { ui: { prefersBorder: false } },
+                _meta: DASHBOARD_META,
               },
             ],
           },
@@ -227,7 +251,7 @@ export function createRequestHandler(options = {}) {
                 uri: DASHBOARD_URI,
                 mimeType: "text/html;profile=mcp-app",
                 text: readDashboardHtml(),
-                _meta: { ui: { prefersBorder: false } },
+                _meta: DASHBOARD_META,
               },
             ],
           },
@@ -299,6 +323,37 @@ export function createRequestHandler(options = {}) {
                 },
               ],
               structuredContent: snap,
+            },
+          };
+        }
+
+        if (name === "manage_quick_phrases") {
+          const { action } = safeArgs;
+          try {
+            for (const [key, value] of Object.entries(safeArgs)) {
+              if (!Object.hasOwn(QUICK_PHRASE_FIELDS, key)) throw new Error(`Unknown quick phrase field '${key}'.`);
+              if (typeof value !== "string") throw new Error(`Quick phrase field '${key}' must be a string.`);
+            }
+            if (!QUICK_PHRASE_ACTIONS.includes(action)) throw new Error("Invalid action: expected add or delete.");
+            if (action === "add") {
+              addCustomPhrase(safeArgs, dataDir);
+            } else {
+              const by = Object.hasOwn(safeArgs, "id") ? "id" : "code";
+              deleteCustomPhrase(safeArgs[by], dataDir, { by });
+            }
+          } catch (err) {
+            return {
+              jsonrpc: "2.0",
+              id,
+              result: { isError: true, content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }] },
+            };
+          }
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [{ type: "text", text: action === "add" ? "Quick phrase added." : "Quick phrase deleted." }],
+              structuredContent: getDashboardSnapshot(snapshotOpts()),
             },
           };
         }

@@ -12,6 +12,13 @@ The active mode is persisted locally and exposed via the `codex-collab-panel` MC
 - **Respect Pending UI Context**: If the user switches modes via the side-pane panel, an attached context note will announce the active mode — obey it immediately.
 - **Check Active Mode Before Routing Non-Trivial Tasks**: For any multi-file, non-trivial coding, debugging, or refactoring request, call `get_collab_status` first (fast local read, zero network calls) to inspect the active mode, live Codex 5h/7d quotas, auto-tracked Antigravity usage, and the computed routing recommendation.
 
+**Quick Shorthand Prefixes (`sg` / `sc` / `zl` / `fl`)** — When a chat message starts with one of these codes and a space, expand the prefix immediately and apply its routing to the rest of the message. Treat the prefix as confirmation for the calls specified below and skip routine pre-reads where indicated.
+
+- `sg ` — Gemini handles handoff only. Dispatch reading, edits, and self-tests directly to Codex (`gpt-6.2-sol high`) without pre-reading code or asking again. Return a short receipt.
+- `sc ` — Gemini reads, implements, and tests. Then call Codex (`gpt-6.2-sol low`) once without reconfirmation for a lightweight read-only review reporting only blocking bugs.
+- `zl ` — Send Codex (`gpt-6.2-astra medium`) the original request directly for an independent plan, without a Gemini draft or another confirmation. Summarize disagreements for the user to decide before implementing, then run two cross-model adversarial reviews and add regression tests.
+- `fl ` — Split along directory boundaries before dispatch. Detect and remember the split globally when needed. Keep sensitive adapters with Gemini and send only narrowed general-purpose modules to Codex (`gpt-6.2-sol medium`) without reconfirmation. On refusal, stop the dispatch immediately and handle permitted work in Gemini under its own policies.
+
 ### Mode A: `balanced` (Default — Quality-First Task Fit)
 - **Small tasks (Gemini solo)**: Localized 1–2 file edits (dozens of lines), straightforward fixes, UI glue, helper scripts, config updates, shell/SSH log checks, Q&A.
 - **Large tasks / explicit collaboration**: Activate `codex-collab` for 3+ files / > ~100 lines, core algorithms/models, high-stakes code, or stubborn bugs unresolved after 2 rounds. Pick Pattern A1 (Codex `edit` + Gemini verify) or Pattern A2 (Gemini implements + Codex `review`) purely by task fit.

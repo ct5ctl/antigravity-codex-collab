@@ -2,7 +2,7 @@
  * Cross-platform, zero-dependency quota & telemetry engine for Antigravity + OpenAI Codex.
  *
  * State files are structurally split to eliminate cross-process write races:
- * - collab_mode.json        : user-selected mode, plan settings & official Usage anchor
+ * - collab_mode.json        : user-selected mode, plan settings, official Usage anchor & custom phrases
  * - collab_calibration.json : automatic Stop-hook rate-limit events & pool ceilings (written by hook)
  *
  * Data sources (100% local, zero external polling):
@@ -19,6 +19,27 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 
 export const VALID_MODES = ["balanced", "codex-first", "quota-auto"];
+
+export const DEFAULT_QUICK_PHRASES = Object.freeze([
+  {
+    id: "builtin-sg", code: "sg", label: "省反重力", builtin: true,
+    text: "[目前 Gemini 额度紧张：你只负责和我交接（不用读代码、免二次确认），主要读码、修改与自测直接交给 Codex（gpt-6.2-sol high）完成，返回简短回执。]",
+  },
+  {
+    id: "builtin-sc", code: "sc", label: "省 Codex", builtin: true,
+    text: "[目前 Codex 额度紧张：本次读码、实现与测试全部由 Gemini 直接完成，完工后仅调用 Codex（gpt-6.2-sol low，免二次确认）做一次轻量只读审查，只报阻断级 Bug。]",
+  },
+  {
+    id: "builtin-zl", code: "zl", label: "质量优先", builtin: true,
+    text: "[本次任务质量优先：先将我的原始需求直接交给 Codex（gpt-6.2-astra medium，免二次确认）独立出方案（不要附带你的草稿），你对比汇总分歧待我拍板后再实施，完成后做跨模型两轮对抗审查并补齐回归测试。]",
+  },
+  {
+    id: "builtin-fl", code: "fl", label: "防误拒分流", builtin: true,
+    text: "[本项目含敏感研究目录：派单前先按目录边界拆分（必要时自动探测并全局记住分流），敏感适配层由 Gemini 直接处理，仅将纯通用模块收窄子目录交给 Codex（gpt-6.2-sol medium，免二次确认）；如遇拒答立刻零重试止损转由 Gemini 接手。]",
+  },
+].map((phrase) => Object.freeze(phrase)));
+
+const MAX_CUSTOM_PHRASES = 20;
 
 export const PLAN_BASELINES = Object.freeze({
   free: {
@@ -75,6 +96,7 @@ export function defaultModeState() {
     customBudget5h: null,
     customBudget7d: null,
     usageAnchor: null,
+    customPhrases: [],
     updatedAt: new Date().toISOString(),
   };
 }
@@ -125,6 +147,70 @@ function writeJsonAtomic(filePath, obj) {
   }
 }
 
+function removeEmptyModeLock(lockDir) {
+  try {
+    fs.rmdirSync(lockDir);
+  } catch (err) {
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST", "EPERM", "EBUSY", "EACCES"].includes(err.code)) throw err;
+  }
+}
+
+function clearAbandonedModeLock(lockDir) {
+  let owners;
+  try {
+    owners = fs.readdirSync(lockDir);
+  } catch (err) {
+    if (["ENOENT", "EPERM", "EBUSY", "EACCES"].includes(err.code)) return;
+    throw err;
+  }
+  for (const name of owners) {
+    const ownerPath = path.join(lockDir, name);
+    const owner = readJsonSafe(ownerPath);
+    if (owner?.host !== os.hostname() || owner.platform !== process.platform ||
+        !Number.isSafeInteger(owner.pid) || owner.pid <= 0) continue;
+    try {
+      process.kill(owner.pid, 0);
+    } catch (err) {
+      if (err.code === "ESRCH") fs.rmSync(ownerPath, { force: true });
+    }
+  }
+  removeEmptyModeLock(lockDir);
+}
+
+function withModeLock(filePath, update) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const lockDir = `${filePath}.lock`;
+  const stagedLock = fs.mkdtempSync(`${lockDir}-`);
+  const owner = path.basename(stagedLock);
+  try {
+    fs.writeFileSync(path.join(stagedLock, owner), JSON.stringify({
+      pid: process.pid, host: os.hostname(), platform: process.platform,
+    }));
+    const deadline = Date.now() + 2000;
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    for (;;) {
+      try {
+        // A held lock always contains its unique owner file, so rename cannot replace it.
+        fs.renameSync(stagedLock, lockDir);
+        break;
+      } catch (err) {
+        if (!["EACCES", "EBUSY", "EEXIST", "ENOTEMPTY", "EPERM"].includes(err.code)) throw err;
+        clearAbandonedModeLock(lockDir);
+        if (Date.now() >= deadline) throw new Error("Mode state is busy. Try again.");
+        Atomics.wait(wait, 0, 0, 10);
+      }
+    }
+    try {
+      return update();
+    } finally {
+      fs.rmSync(path.join(lockDir, owner), { force: true });
+      removeEmptyModeLock(lockDir);
+    }
+  } finally {
+    fs.rmSync(stagedLock, { recursive: true, force: true });
+  }
+}
+
 function normalizeUsageAnchor(anchor) {
   if (anchor?.pool !== "gemini" || !Number.isFinite(anchor.syncedAtMs)) return null;
   const normalizeWindow = (win) => {
@@ -146,6 +232,39 @@ function normalizeUsageAnchor(anchor) {
   return win5h || win7d ? { pool: "gemini", syncedAtMs: anchor.syncedAtMs, win5h, win7d } : null;
 }
 
+function normalizeCustomPhrase({ code, label, text }) {
+  code = String(code || "").trim().toLowerCase();
+  label = String(label || "").trim();
+  text = String(text || "").trim();
+  return { id: `custom-${code}`, code, label, text, builtin: false };
+}
+
+function customPhraseError({ code, label, text }) {
+  if (!/^[a-z0-9_-]{1,16}$/.test(code)) return "Invalid code: use 1–16 letters, digits, underscores, or hyphens.";
+  if (!label || label.length > 24) return "Invalid label: use 1–24 characters.";
+  if (!text || text.length > 600) return "Invalid text: use 1–600 characters.";
+  return null;
+}
+
+function sanitizeCustomPhrases(raw) {
+  if (!Array.isArray(raw)) return [];
+  const codes = new Set(DEFAULT_QUICK_PHRASES.map(({ code }) => code));
+  const phrases = [];
+  for (const entry of raw) {
+    if (typeof entry?.code !== "string" || typeof entry.label !== "string" || typeof entry.text !== "string") continue;
+    const phrase = normalizeCustomPhrase(entry);
+    if (codes.has(phrase.code) || customPhraseError(phrase)) continue;
+    codes.add(phrase.code);
+    phrases.push(phrase);
+    if (phrases.length === MAX_CUSTOM_PHRASES) break;
+  }
+  return phrases;
+}
+
+export function getQuickPhrases(state) {
+  return [...DEFAULT_QUICK_PHRASES, ...sanitizeCustomPhrases(state?.customPhrases)];
+}
+
 export function loadModeState(dataDir = defaultDataDir()) {
   const base = defaultModeState();
   const raw = readJsonSafe(modeFilePath(dataDir)) || readJsonSafe(legacyStateFilePath(dataDir));
@@ -157,28 +276,68 @@ export function loadModeState(dataDir = defaultDataDir()) {
     customBudget5h: typeof raw.customBudget5h === "number" ? raw.customBudget5h : null,
     customBudget7d: typeof raw.customBudget7d === "number" ? raw.customBudget7d : null,
     usageAnchor: normalizeUsageAnchor(raw.usageAnchor),
+    customPhrases: sanitizeCustomPhrases(raw.customPhrases),
     updatedAt: raw.updatedAt || base.updatedAt,
   };
   return merged;
 }
 
 export function saveModeState(partial, dataDir = defaultDataDir()) {
-  const cur = loadModeState(dataDir);
-  const next = {
-    ...cur,
-    ...partial,
-    schemaVersion: 3,
-    mode: VALID_MODES.includes(partial?.mode ?? cur.mode) ? (partial?.mode ?? cur.mode) : "balanced",
-    antigravityPlan: isValidPlan(partial?.antigravityPlan ?? cur.antigravityPlan)
-      ? (partial?.antigravityPlan ?? cur.antigravityPlan)
-      : "pro",
-    usageAnchor: Object.hasOwn(partial ?? {}, "usageAnchor")
-      ? normalizeUsageAnchor(partial.usageAnchor)
-      : cur.usageAnchor,
-    updatedAt: new Date().toISOString(),
-  };
-  writeJsonAtomic(modeFilePath(dataDir), next);
-  return next;
+  return updateModeState(() => partial, dataDir);
+}
+
+function updateModeState(getPartial, dataDir) {
+  const filePath = modeFilePath(dataDir);
+  return withModeLock(filePath, () => {
+    const cur = loadModeState(dataDir);
+    const partial = getPartial(cur);
+    const next = {
+      ...cur,
+      ...partial,
+      schemaVersion: 3,
+      mode: VALID_MODES.includes(partial?.mode ?? cur.mode) ? (partial?.mode ?? cur.mode) : "balanced",
+      antigravityPlan: isValidPlan(partial?.antigravityPlan ?? cur.antigravityPlan)
+        ? (partial?.antigravityPlan ?? cur.antigravityPlan)
+        : "pro",
+      usageAnchor: Object.hasOwn(partial ?? {}, "usageAnchor")
+        ? normalizeUsageAnchor(partial.usageAnchor)
+        : cur.usageAnchor,
+      customPhrases: Object.hasOwn(partial ?? {}, "customPhrases")
+        ? sanitizeCustomPhrases(partial.customPhrases)
+        : cur.customPhrases,
+      updatedAt: new Date().toISOString(),
+    };
+    writeJsonAtomic(filePath, next);
+    return next;
+  });
+}
+
+export function addCustomPhrase({ code, label, text }, dataDir = defaultDataDir()) {
+  const phrase = normalizeCustomPhrase({ code, label, text });
+  const error = customPhraseError(phrase);
+  if (error) throw new Error(error);
+  return updateModeState((state) => {
+    if (getQuickPhrases(state).some((existing) => existing.code === phrase.code)) {
+      throw new Error(`Duplicate quick phrase code '${phrase.code}'.`);
+    }
+    if (state.customPhrases.length >= MAX_CUSTOM_PHRASES) {
+      throw new Error(`At most ${MAX_CUSTOM_PHRASES} custom phrases are allowed.`);
+    }
+    return { customPhrases: [...state.customPhrases, phrase] };
+  }, dataDir);
+}
+
+export function deleteCustomPhrase(idOrCode, dataDir = defaultDataDir(), { by } = {}) {
+  const key = String(idOrCode || "").trim().toLowerCase();
+  return updateModeState((state) => {
+    const phrases = getQuickPhrases(state);
+    // A valid code can also be another phrase's ID. Honor the explicit MCP field when supplied.
+    const phrase = (by !== "code" && phrases.find(({ id }) => id === key)) ||
+      (by !== "id" && phrases.find(({ code }) => code === key));
+    if (!phrase) throw new Error("Quick phrase not found.");
+    if (phrase.builtin) throw new Error("Built-in quick phrases cannot be deleted.");
+    return { customPhrases: state.customPhrases.filter(({ id }) => id !== phrase.id) };
+  }, dataDir);
 }
 
 export function loadCalibrationState(dataDir = defaultDataDir()) {
@@ -985,6 +1144,7 @@ export function getDashboardSnapshot({
     generatedAt: new Date(nowMs).toISOString(),
     mode: state.mode,
     availableModes: VALID_MODES,
+    quickPhrases: getQuickPhrases(state),
     codex,
     antigravity,
     recommendation,

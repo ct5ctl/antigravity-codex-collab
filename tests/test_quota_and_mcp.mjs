@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 import {
   calibrationFilePath,
   computeRoutingRecommendation,
   computeWeightedTokens,
+  DEFAULT_QUICK_PHRASES,
   getDashboardSnapshot,
+  loadModeState,
   loadState,
   modeFilePath,
   normalizeCodexSnapshot,
@@ -26,7 +29,7 @@ import {
   setMode,
   syncAntigravityUsageAnchor,
 } from "../mcp/quota_engine.mjs";
-import { DASHBOARD_URI, SUPPORTED_PROTOCOL_VERSIONS, createRequestHandler } from "../mcp/server.mjs";
+import { DASHBOARD_URI, SUPPORTED_PROTOCOL_VERSIONS, createRequestHandler, getToolDefinitions } from "../mcp/server.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -663,4 +666,173 @@ test("MCP quota settings validates Usage pairs before applying settings or reset
   assert.equal(adjusted.antigravity.window7d.anchored, true);
   assert.equal(adjusted.antigravity.window5h.anchored, false);
   assert.equal(loadState(opts.dataDir).usageAnchor.win5h, null);
+});
+
+test("quick phrases include exactly the four frozen built-ins", () => {
+  assert.equal(Object.isFrozen(DEFAULT_QUICK_PHRASES), true);
+  assert.deepEqual(DEFAULT_QUICK_PHRASES.map(({ code }) => code), ["sg", "sc", "zl", "fl"]);
+  assert.ok(DEFAULT_QUICK_PHRASES.every(({ builtin, code, id }) => builtin === true && id === `builtin-${code}`));
+});
+
+test("MCP dashboard resource requests clipboard write access for phrase buttons", (t) => {
+  const handler = createRequestHandler(usageFixture(t));
+  const listed = handler({ jsonrpc: "2.0", id: 1, method: "resources/list" }).result.resources;
+  const read = handler({
+    jsonrpc: "2.0", id: 2, method: "resources/read", params: { uri: DASHBOARD_URI },
+  }).result.contents;
+  for (const entries of [listed, read]) {
+    const dashboard = entries.find(({ uri }) => uri === DASHBOARD_URI);
+    assert.deepEqual(dashboard?._meta?.ui?.permissions, { clipboardWrite: {} });
+  }
+});
+
+test("MCP manages custom phrases in mode state and exposes them in dashboard snapshots", (t) => {
+  const opts = usageFixture(t);
+  const { dataDir } = opts;
+  const tool = getToolDefinitions().find(({ name }) => name === "manage_quick_phrases");
+  assert.deepEqual(tool?._meta?.ui?.visibility, ["app"]);
+  assert.deepEqual(tool.inputSchema.required, ["action"]);
+  assert.equal(tool.inputSchema.additionalProperties, false);
+
+  let handler = createRequestHandler(opts);
+  const call = (name, args = {}) => handler({
+    jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name, arguments: args },
+  }).result;
+  const manage = (args) => call("manage_quick_phrases", args);
+  const phrase = { id: "custom-bg", code: "bg", label: "查Bug", text: "检查回归 <bug>", builtin: false };
+  const add = { action: "add", code: " BG ", label: ` ${phrase.label} `, text: ` ${phrase.text} ` };
+  const expectedPhrases = [...DEFAULT_QUICK_PHRASES, phrase];
+
+  assert.deepEqual(manage(add).structuredContent.quickPhrases, expectedPhrases);
+  assert.equal(fs.existsSync(calibrationFilePath(dataDir)), false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(modeFilePath(dataDir), "utf8")).customPhrases, [phrase]);
+  saveCalibrationState({ autoCalibratedBudget5h: 12_000_000 }, dataDir);
+  const calibrationBefore = fs.readFileSync(calibrationFilePath(dataDir), "utf8");
+  saveModeState({ mode: "quota-auto" }, dataDir);
+  handler = createRequestHandler(opts);
+  for (const name of ["open_dashboard", "get_collab_status"]) {
+    assert.deepEqual(call(name).structuredContent.quickPhrases, expectedPhrases);
+  }
+
+  const modeBefore = fs.readFileSync(modeFilePath(dataDir), "utf8");
+  for (const [args, error] of [
+    [{ ...add, code: " sg " }, /duplicate|already/i],
+    [{ ...add, code: "bG" }, /duplicate|already/i],
+    [{ ...add, code: "invalid code" }, /code/i],
+    [{ ...add, code: "a".repeat(17) }, /code/i],
+    [{ ...add, label: " " }, /label/i],
+    [{ ...add, label: "a".repeat(25) }, /label/i],
+    [{ ...add, text: "" }, /text/i],
+    [{ ...add, text: "a".repeat(601) }, /text/i],
+    [{ ...add, text: 42 }, /text/i],
+    [{ ...add, extra: true }, /extra/i],
+    [{ action: "update" }, /action/i],
+    [{ action: "delete", id: "builtin-fl" }, /built-in/i],
+    [{ action: "delete", code: "SL" }, /not found/i],
+    [{ action: "delete", code: "SC" }, /built-in/i],
+  ]) {
+    const result = manage(args);
+    assert.equal(result?.isError, true, JSON.stringify(args));
+    assert.match(result.content[0].text, error);
+  }
+  assert.equal(fs.readFileSync(modeFilePath(dataDir), "utf8"), modeBefore);
+
+  assert.deepEqual(manage({ action: "delete", id: phrase.id }).structuredContent.quickPhrases, DEFAULT_QUICK_PHRASES);
+  manage(add);
+  assert.deepEqual(manage({ action: "delete", code: " BG " }).structuredContent.quickPhrases, DEFAULT_QUICK_PHRASES);
+  manage(add);
+  manage({ ...add, code: "custom-bg" });
+  assert.deepEqual(manage({ action: "delete", code: "custom-bg" }).structuredContent.quickPhrases, expectedPhrases);
+  manage({ action: "delete", id: phrase.id });
+  assert.deepEqual(loadModeState(dataDir).customPhrases, []);
+  assert.equal(fs.readFileSync(calibrationFilePath(dataDir), "utf8"), calibrationBefore);
+});
+
+test("mode state sanitizes saved and loaded custom phrases and caps additions at 20", (t) => {
+  const opts = usageFixture(t);
+  const { dataDir } = opts;
+  const customPhrases = [null, { code: "sg", label: "Reserved", text: "Reserved" }, { code: "invalid code" }];
+  const expected = Array.from({ length: 20 }, (_, i) => ({
+    id: `custom-p${i}`, code: `p${i}`, label: `Phrase ${i}`, text: `Text ${i}`, builtin: false,
+  }));
+  customPhrases.push(...expected.map((p) => ({ ...p, id: "wrong", code: ` ${p.code.toUpperCase()} `, builtin: true })));
+  customPhrases.splice(4, 0, { code: "p0", label: "Duplicate", text: "Duplicate" });
+  customPhrases.push({ code: "overflow", label: "Overflow", text: "Overflow" });
+  assert.deepEqual(saveModeState({ customPhrases }, dataDir).customPhrases, expected);
+  fs.writeFileSync(modeFilePath(dataDir), JSON.stringify({ customPhrases }), "utf8");
+  assert.deepEqual(loadModeState(dataDir).customPhrases, expected);
+
+  const result = createRequestHandler(opts)({
+    jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: {
+      name: "manage_quick_phrases",
+      arguments: { action: "add", code: "new", label: "New", text: "New phrase" },
+    },
+  }).result;
+  assert.equal(result?.isError, true);
+  assert.match(result.content[0].text, /20/);
+  assert.deepEqual(loadModeState(dataDir).customPhrases, expected);
+});
+
+test("concurrent MCP processes preserve every custom phrase addition", async (t) => {
+  const { dataDir } = usageFixture(t);
+  const source = `
+    import { addCustomPhrase, saveModeState } from "./mcp/quota_engine.mjs";
+    const [, dataDir, prefix] = process.argv;
+    for (let i = 0; i < 5; i++) {
+      const code = prefix + i;
+      addCustomPhrase({ code, label: code, text: code }, dataDir);
+      saveModeState({ mode: "quota-auto" }, dataDir);
+    }
+  `;
+  const run = promisify(execFile);
+  const codes = ["a", "b", "c", "d"];
+  await Promise.all(codes.map((prefix) => run(process.execPath, [
+    "--input-type=module", "--eval", source, dataDir, prefix,
+  ], { cwd: REPO_ROOT })));
+  const state = loadModeState(dataDir);
+  assert.equal(state.mode, "quota-auto");
+  assert.deepEqual(state.customPhrases.map(({ code }) => code).sort(), codes.flatMap((prefix) =>
+    Array.from({ length: 5 }, (_, i) => prefix + i)));
+});
+
+test("mode state writes recover a lock abandoned by a local process", (t) => {
+  const { dataDir } = usageFixture(t);
+  const source = `
+    import fs from "node:fs";
+    import { saveModeState } from "./mcp/quota_engine.mjs";
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      if (to.endsWith(".lock")) process.exit(0);
+    };
+    saveModeState({ mode: "codex-first" }, process.argv[1]);
+    process.exit(1);
+  `;
+  execFileSync(process.execPath, ["--input-type=module", "--eval", source, dataDir], {
+    cwd: REPO_ROOT, stdio: "inherit",
+  });
+  assert.equal(loadModeState(dataDir).mode, "balanced");
+  assert.equal(saveModeState({ mode: "quota-auto" }, dataDir).mode, "quota-auto");
+  assert.deepEqual(fs.readdirSync(dataDir), ["collab_mode.json"]);
+});
+
+test("UI quick phrase actions read inputs before rendering and re-enable controls before the final render", () => {
+  const src = fs.readFileSync(path.join(REPO_ROOT, "ui-src", "app.mjs"), "utf8");
+  for (const [name, action, inputs] of [
+    ["addQuickPhrase", "add", ["phrase-code", "phrase-label", "phrase-text"]],
+    ["deleteQuickPhrase", "delete", []],
+  ]) {
+    const block = src.match(new RegExp(`async function ${name}\\([^\\n]*\\) \\{([\\s\\S]*?)\\n\\}`))?.[1];
+    assert.ok(block, `${name} must exist`);
+    const firstRender = block.indexOf("render(");
+    assert.ok(firstRender >= 0);
+    for (const input of inputs) {
+      const read = block.indexOf(`el("${input}").value`);
+      assert.ok(read >= 0 && read < firstRender, `${name} must read ${input} before rendering`);
+    }
+    assert.match(block, new RegExp(`name: "manage_quick_phrases",\\s*arguments: \\{ action: "${action}"`));
+    assert.match(block, /finally\s*\{\s*busy = false;\s*if \(nextSnap\) render\(nextSnap\);/);
+  }
 });
