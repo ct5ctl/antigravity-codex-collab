@@ -70,6 +70,11 @@ Uses `get_collab_status` to compare **live Codex 5h/7d remaining quota & reset c
 2. **2-Round Stop-Loss Cap**: Allow **at most 2 review rounds** (and at most 3 total automated Gemini-Codex rounds per subtask). If still unresolved after 2 review rounds, **stop immediately** and escalate to the user.
 3. **Mechanical Error-Ratchet**: Whenever a user correction or Codex review catches a real bug, permanently block that bug class in priority order: (1) automated guard test / assertion / type check with clear fix hint, (2) API/structure refactor making the bug unrepresentable, (3) prose rules only if (1) and (2) are infeasible.
 
+### Scope Boundaries & Refusal Stop-Loss
+
+- Honor `.codex-collab.json` when present and pass workdir-relative paths with `-ScopePaths` / `--scope-paths` for scoped dispatches. Apply `codexAllowedPaths` and `geminiOnlyPaths` so restricted modules and domain adapters stay with Gemini. Use `narrowWorkdir` to start eligible Codex runs in the standalone module's directory.
+- **Zero-Retry Refusal Stop-Loss.** On `refused: true` (exit `4`) or `route_to: gemini` (exit `3`), stop the Codex dispatch immediately. Never reword, retry, or try to work around a refusal. Handle permitted work in Gemini under its own policies, or ask the user to narrow the scope to standalone general-purpose modules.
+
 ## 5. Verification, Communication & Safety Discipline
 
 - **Anti-Carelessness Check**: Never claim completion based on assumption. Ensure real verification commands actually ran and passed (by Gemini in `balanced`, or by Codex with verified command output in `codex-first`).

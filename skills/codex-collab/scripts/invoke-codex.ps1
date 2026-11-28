@@ -28,10 +28,16 @@ param(
 
     [string]$Distro = "",
 
-    [switch]$NativeWindows
+    [switch]$NativeWindows,
+
+    [string[]]$ScopePaths = @(),
+
+    [string]$Config = ""
 )
 
 $ErrorActionPreference = "Stop"
+# The bridge uses nonzero exit codes for routing and refusal results.
+$PSNativeCommandUseErrorActionPreference = $false
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 $bridgeLocalPath = Join-Path $PSScriptRoot "codex_bridge.py"
@@ -68,9 +74,14 @@ try {
     if ($NativeWindows) {
         $bridgeArgs += @("--workdir", $resolvedWorkdir)
         if ($resolvedPromptFile) { $bridgeArgs += @("--prompt-file", $resolvedPromptFile) }
+        if ($Config) { $bridgeArgs += @("--config", $Config) }
     } else {
         $bridgeArgs += @("--workdir", ($resolvedWorkdir -replace '\\', '/'))
         if ($resolvedPromptFile) { $bridgeArgs += @("--prompt-file", ($resolvedPromptFile -replace '\\', '/')) }
+        if ($Config) { $bridgeArgs += @("--config", ($Config -replace '\\', '/')) }
+    }
+    foreach ($scopePath in $ScopePaths) {
+        $bridgeArgs += "--scope-paths=$($scopePath -replace '\\', '/')"
     }
 
     if ($ThreadId) { $bridgeArgs += @("--thread-id", $ThreadId) }
@@ -88,7 +99,7 @@ try {
             Write-Error "Python 3 not found on Windows PATH."
             exit 127
         }
-        & $py.Source $bridgeLocalPath @bridgeArgs
+        & $py.Source -X utf8 $bridgeLocalPath @bridgeArgs
         exit $LASTEXITCODE
     }
 
@@ -106,7 +117,7 @@ try {
         exit 1
     }
 
-    & wsl.exe @distroPrefix -- python3 $bridgeWslPath @bridgeArgs
+    & wsl.exe @distroPrefix -- python3 -X utf8 $bridgeWslPath @bridgeArgs
     exit $LASTEXITCODE
 }
 finally {

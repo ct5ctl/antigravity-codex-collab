@@ -63,6 +63,29 @@ Talk naturally to Gemini in Antigravity:
 - `$env:CODEX_WSL_DISTRO = "Ubuntu-24.04"` — target a specific WSL2 distro instead of the system default.
 - Pass `-NativeWindows` to `invoke-codex.ps1` if you prefer native Windows `codex` over WSL2.
 
+### Project Scope & Refusal Stop-Loss
+
+Put an optional `.codex-collab.json` in the project root.
+
+```json
+{
+  "codexAllowedPaths": ["libs/graph/", "tests/graph/"],
+  "geminiOnlyPaths": ["restricted_module/"],
+  "narrowWorkdir": true
+}
+```
+
+Pass workdir-relative paths with `--scope-paths libs/graph/store.py,libs/graph/view.py`
+or PowerShell `-ScopePaths @("libs/graph/store.py", "libs/graph/view.py")`. The
+bridge checks the Gemini-only rules first, then any non-empty allowlist.
+Eligible `ask` and `edit` runs can start in the deepest common allowed
+subdirectory. Use `--config` or `-Config` to select a specific config file.
+
+A blocked scope exits with code `3` and `route_to: gemini` before starting
+Codex. A detected refusal exits with code `4` and `refused: true`. Both end
+the dispatch immediately. Gemini may handle permitted work under its own
+policies, or ask the user to narrow the scope. Never reword or retry a refusal.
+
 ## Directory Structure
 
 ```text

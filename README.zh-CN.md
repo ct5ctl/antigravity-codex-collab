@@ -60,6 +60,28 @@ git clone https://github.com/ct5ctl/antigravity-codex-collab.git ~/.gemini/confi
 - `$env:CODEX_WSL_DISTRO = "Ubuntu-24.04"`：指定目标 WSL2 发行版（默认使用系统默认发行版）。
 - 传 `-NativeWindows` 给 `invoke-codex.ps1` 可改用原生 Windows `codex`。
 
+### 项目范围路由与拒绝止损
+
+可在项目根目录放置 `.codex-collab.json`。
+
+```json
+{
+  "codexAllowedPaths": ["libs/graph/", "tests/graph/"],
+  "geminiOnlyPaths": ["restricted_module/"],
+  "narrowWorkdir": true
+}
+```
+
+通过 `--scope-paths libs/graph/store.py,libs/graph/view.py` 或 PowerShell
+的 `-ScopePaths @("libs/graph/store.py", "libs/graph/view.py")` 传入相对于工作目录的路径。
+桥接脚本先检查 Gemini 专属路径，再检查非空的 Codex 允许列表。符合条件的
+`ask` 和 `edit` 可以在最深的共同允许子目录中运行。可用 `--config` 或
+`-Config` 指定配置文件。
+
+范围检查未通过时，脚本在启动 Codex 前返回退出码 `3` 和 `route_to: gemini`。
+检测到 Codex 拒绝时，脚本返回退出码 `4` 和 `refused: true`。遇到任一结果都应立即停止
+本次派发。Gemini 可以按自身政策处理允许的工作，也可以请用户缩小范围。不得改写提示词重试或绕过拒绝。
+
 ## 运行单元测试
 
 ```bash

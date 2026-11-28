@@ -123,6 +123,48 @@ bash "<skill-dir>/scripts/invoke-codex.sh" \
 - `-NativeWindows`: Run native Windows `codex` instead of WSL2.
 - `-PromptFile <file>` / `--prompt-file <file>`: Recommended for long briefs, diffs, or logs.
 
+## Project Scope & Refusal Stop-Loss
+
+Use `-ScopePaths @("libs/graph/store.py", "libs/graph/view.py")` when calling the
+script directly in PowerShell. In Bash, use repeated `--scope-paths` flags or
+`--scope-paths libs/graph/store.py,libs/graph/view.py`. Paths are relative to
+`Workdir` and use forward slashes. Absolute paths and paths resolving outside
+the workdir are usage errors (exit `2`).
+
+Place an optional `.codex-collab.json` in the workdir or an ancestor up to
+the Git root. The nearest file wins. Use `-Config <file>` / `--config <file>`
+to load a specific file. Relative config filenames resolve from the launch
+directory. When the config is between the workdir and the Git root, its rules
+are relative to the config directory. Other configs use workdir-relative rules.
+
+```json
+{
+  "codexAllowedPaths": ["libs/graph/", "tests/graph/"],
+  "geminiOnlyPaths": ["restricted_module/"],
+  "narrowWorkdir": true
+}
+```
+
+Rules match whole paths and their descendants. `geminiOnlyPaths` takes
+precedence, including when a scoped directory contains a listed path.
+A non-empty `codexAllowedPaths` requires every scoped path to match.
+`narrowWorkdir` defaults to `true` when a config is loaded. Eligible `ask` and
+`edit` runs start in the deepest common existing subdirectory of the scope
+if the allowlist permits it. Review, resume, and worktree runs use the
+original workdir. Results report `effective_workdir` and, when loaded,
+`config_path`.
+
+| Exit code | Result |
+| --- | --- |
+| `2` | Usage, scope path, or config error |
+| `3` | Scope routed to Gemini before Codex starts (`route_to: gemini`) |
+| `4` | Policy refusal stop-loss (`refused: true`) |
+
+On exit `3` or `4` with the corresponding result marker, stop immediately.
+Never reword, retry, or work around a refusal. Gemini can handle permitted
+work under its own policies or ask the user to narrow the scope to standalone
+general-purpose modules.
+
 ## Guardrails (Mandatory)
 
 1. **Follow Active Mode**: Respect `balanced`, `codex-first` (Thin Dispatch), or `quota-auto` from `get_collab_status`.
