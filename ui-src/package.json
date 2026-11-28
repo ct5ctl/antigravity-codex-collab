@@ -1,0 +1,12 @@
+{
+  "name": "codex-collab-ui-build",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "latest",
+    "esbuild": "^0.25.0"
+  }
+}

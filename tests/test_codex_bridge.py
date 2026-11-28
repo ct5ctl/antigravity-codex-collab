@@ -163,15 +163,15 @@ class TestEndToEndMockedCli(unittest.TestCase):
             self.assertEqual(rec["thread_id"], "tid-plan-001")
             self.assertEqual(rec["preset"], "plan")
 
-    def test_review_mode_defaults_to_review_preset_when_prompt_empty(self):
+    def test_review_mode_uncommitted_without_prompt_uses_native_review(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             captured_cmd: list[str] = []
-            captured_input = b""
+            captured_input = None
 
             def fake_run(cmd, **kwargs):
                 nonlocal captured_cmd, captured_input
                 captured_cmd = list(cmd)
-                captured_input = kwargs.get("input") or b""
+                captured_input = kwargs.get("input")
                 out_idx = cmd.index("-o") + 1
                 pathlib.Path(cmd[out_idx]).write_text("VERDICT: PASS (0 blocking issues).", encoding="utf-8")
                 return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
@@ -195,8 +195,58 @@ class TestEndToEndMockedCli(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(captured_cmd[:3], ["/usr/bin/codex", "exec", "review"])
             self.assertIn("--uncommitted", captured_cmd)
-            self.assertIn("[COLLABORATION CONTRACT — TWO-TIER ADVERSARIAL REVIEW]", captured_input.decode("utf-8"))
-            self.assertIn("VERDICT: PASS", stdout_buf.getvalue())
+            # Regression guard: codex-cli rejects combining --uncommitted with stdin prompt '-'
+            self.assertNotIn("-", captured_cmd)
+            self.assertIsNone(captured_input)
+
+    def test_review_mode_with_preset_and_uncommitted_uses_readonly_exec(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            captured_cmd: list[str] = []
+            captured_input = b""
+
+            def fake_run(cmd, **kwargs):
+                nonlocal captured_cmd, captured_input
+                captured_cmd = list(cmd)
+                captured_input = kwargs.get("input") or b""
+                out_idx = cmd.index("-o") + 1
+                pathlib.Path(cmd[out_idx]).write_text("VERDICT: PASS (0 blocking issues).", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+            stdout_buf = io.StringIO()
+            with (
+                mock.patch.object(bridge, "is_wsl", return_value=False),
+                mock.patch.object(bridge.platform, "system", return_value="Linux"),
+                mock.patch.object(bridge, "find_codex_binary", return_value="/usr/bin/codex"),
+                mock.patch.object(bridge.subprocess, "run", side_effect=fake_run),
+                mock.patch.dict(os.environ, {"CODEX_HOME": tmpdir}),
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "codex_bridge.py",
+                        "--mode",
+                        "review",
+                        "--preset",
+                        "review",
+                        "--workdir",
+                        tmpdir,
+                        "--uncommitted",
+                        "--prompt",
+                        "Check edge cases.",
+                    ],
+                ),
+                mock.patch.object(sys, "stdout", stdout_buf),
+            ):
+                rc = bridge.main()
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured_cmd[:4], ["/usr/bin/codex", "exec", "-s", "read-only"])
+            self.assertNotIn("--uncommitted", captured_cmd)
+            self.assertEqual(captured_cmd[-1], "-")
+            prompt_sent = captured_input.decode("utf-8")
+            self.assertIn("[REVIEW SCOPE]", prompt_sent)
+            self.assertIn("[COLLABORATION CONTRACT — TWO-TIER ADVERSARIAL REVIEW]", prompt_sent)
+            self.assertIn("Check edge cases.", prompt_sent)
 
     def test_missing_codex_returns_127(self):
         stderr_buf = io.StringIO()

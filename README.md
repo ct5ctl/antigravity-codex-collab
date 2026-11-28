@@ -2,39 +2,31 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
-A lightweight, transparent, cross-platform **Google Antigravity** plugin that orchestrates **OpenAI Codex CLI** as a specialist collaborator alongside Gemini.
+A lightweight, transparent, cross-platform **Google Antigravity** plugin that orchestrates **OpenAI Codex CLI** as a specialist collaborator alongside Gemini — complete with a built-in **side-pane control panel** (`aux_pane` / `global` MCP App), **3 switchable modes**, and **automatic local dual-side quota telemetry**.
 
 ## Why This Plugin?
 
-Single-model workflows often suffer from "echo-chamber" blind spots, while heavyweight multi-agent wrappers can be opaque, hard to control, or fragile across platforms. **Codex Collaboration (`codex-collab`)** brings structured, task-driven Gemini + Codex teamwork with zero third-party daemon overhead:
-
-- **Task-Size Routing**: Gemini handles small, localized tasks solo for maximum speed; cross-model collaboration activates automatically for self-contained complex modules, core algorithms, stubborn bugs, or explicit user requests.
-- **Plan-First + Difficulty-Matched Model Picker**: Before every new Codex invocation, Gemini combines plan confirmation, division of labor, and 3–4 `(model, reasoning_effort)` options (marking a balanced recommendation) into **one single prompt**.
-- **Unbiased Dual-Proposal Planning (`--preset plan`)**: For major architecture decisions, Codex receives only raw user requirements + verified codebase facts (never Gemini's draft) and tags assumptions as `[SPECULATION]`, preventing echo-chamber agreement.
-- **Two-Tier Adversarial Review & 2-Round Stop-Loss (`--preset review`)**: Strictly separates **Blocking** defects (requiring concrete trigger paths) from **Non-Blocking** suggestions, capping review loops at 2 rounds before human escalation and locking real bugs via mechanical tests/type checks (error-ratchet).
-- **Adaptive Workflows**:
-  - **Track A (Features / Refactors)**: Choose between *Gemini plans & verifies + Codex `edit` implements* (great for self-contained backend/algorithm modules) or *Gemini implements + Codex `review` checks* (great for fast cross-system iteration).
-  - **Track B (Core Algorithms / Research / Stubborn Bugs)**: Unbiased design/root-cause cross-check (`ask` with `plan`/`debug` preset) → single-writer implementation + smoke tests → cross-model two-tier `review`.
-- **Full Cross-Platform Portability**:
-  - **Windows**: Runs Codex seamlessly inside your default **WSL2** distro (avoiding PowerShell quoting, encoding, and Windows CLI quirks) with automatic Windows↔WSL path translation, or native Windows via `-NativeWindows`.
-  - **macOS & Linux**: Invokes your local `codex` CLI natively with Python 3 standard library only (zero pip dependencies).
-- **Multi-Turn Continuity & Guardrails**: Automatically captures `thread_id` for `resume` cache reuse, verifies premises before dispatching, supports `--worktree` isolation, translates dense Codex reports into human-readable takeaways, and logs every run to `~/.codex/antigravity-runs/history.jsonl`.
+- **Built-In Control Panel & 3 Switchable Modes**:
+  Open the **Codex Collab** side-pane panel anytime to view real-time quotas and switch modes with one click (persisted globally and synced straight onto your next message via `updateModelContext`):
+  1. **`balanced` (Default — Quality-First)**: Gemini handles small tasks solo; large features, core algorithms, and stubborn bugs route by task fit.
+  2. **`codex-first` (Save Antigravity Quota — Thin Dispatch)**: Offloads medium and large tasks (`>1 file` / `>30 lines` / multi-step debugging) to Codex. Gemini skips heavy codebase pre-reads and full-diff re-reads, letting Codex read, implement, and test inside its own sandbox and return a concise receipt.
+  3. **`quota-auto` (Quota-Aware Dynamic Balancing)**: Automatically compares live Codex 5h/7d remaining quotas & reset countdowns against auto-tracked Antigravity 5h/7d weighted token load (`remaining% / hours_until_reset` + `85%/90%` limit avoidance) to nudge routing toward whichever side has more headroom or resets sooner.
+- **100% Automatic Local Quota Telemetry (Zero Manual Reporting, Zero Polling)**:
+  - **OpenAI Codex**: Passively reads the latest official `rate_limits` snapshot (`5h` + `7d` remaining % and exact reset timestamps) from local `~/.codex/sessions/` (checks both WSL2 and Windows on Windows hosts).
+  - **Google Antigravity**: Incrementally aggregates exact per-turn `model` + `input` / `cache_read` / `output` tokens from recent 7-day local `transcript.jsonl` files, paired with an official `Stop` lifecycle hook (`hooks.json`) that automatically self-calibrates budget ceilings if a rate-limit error occurs.
+- **Plan-First + Difficulty-Matched Model Picker**: Combines plan confirmation, active mode/quota summary, division of labor, and 3–4 `(model, reasoning_effort)` options into **one single prompt**.
+- **Unbiased Dual-Proposal Planning (`--preset plan`)**: Passes only raw user requirements + verified code facts to Codex (never Gemini's draft) and marks unverified assumptions as `[SPECULATION]`.
+- **Two-Tier Adversarial Review & 2-Round Stop-Loss (`--preset review`)**: Separates **Blocking** defects (requiring exact `file:line` + trigger path) from **Non-Blocking** suggestions, capping review loops at 2 rounds and locking real bugs via mechanical tests/type checks.
+- **Full Cross-Platform, Zero Runtime Dependencies**: Pure Python 3 stdlib + pure Node.js stdlib + pre-bundled single-file HTML UI (`ui/dashboard.html`) — **zero `pip install` and zero `npm install` for end users**.
 
 ## Prerequisites
 
 1. **Google Antigravity** (App, IDE, or `agy` CLI)
-2. **OpenAI Codex CLI** installed and authenticated:
-   - **Windows (Recommended)**: Install inside your default WSL2 Linux distro:
-     ```bash
-     npm install -g @openai/codex@latest
-     codex login
-     ```
-   - **macOS / Linux**:
-     ```bash
-     npm install -g @openai/codex@latest
-     codex login
-     ```
-3. **Python 3** (standard library only, no extra packages required; preinstalled on macOS/Ubuntu/WSL2)
+2. **Node.js 18+** (already installed alongside Codex CLI; runs the zero-dependency MCP App panel and `Stop` hook)
+3. **Python 3** (standard library only; runs `codex_bridge.py`)
+4. **OpenAI Codex CLI** installed and authenticated:
+   - **Windows (Recommended)**: Install inside your default WSL2 distro (`npm install -g @openai/codex@latest && codex login`)
+   - **macOS / Linux**: Install natively (`npm install -g @openai/codex@latest && codex login`)
 
 ## Installation
 
@@ -44,7 +36,6 @@ agy plugin install https://github.com/ct5ctl/antigravity-codex-collab
 ```
 
 ### Option 2: Antigravity App / IDE (Global Plugin)
-Clone directly into your global Antigravity plugins folder:
 
 **Windows (PowerShell):**
 ```powershell
@@ -56,32 +47,42 @@ git clone https://github.com/ct5ctl/antigravity-codex-collab.git "$env:USERPROFI
 git clone https://github.com/ct5ctl/antigravity-codex-collab.git ~/.gemini/config/plugins/codex-collab
 ```
 
-Restart or start a new conversation — the plugin loads automatically and can be toggled on/off in **Customizations → Installed**.
+The plugin loads automatically and can be toggled in **Customizations → Installed**. Open the **Codex Collab** panel from the side pane `+` menu, the left sidebar, or by asking Gemini *"Open the Codex Collab panel"*.
 
 ## Usage
 
-Simply talk naturally to Gemini in Antigravity:
+Talk naturally to Gemini in Antigravity:
 
-- *"Collaborate with Codex on this feature: draft a plan first and let me pick the Codex model tier."*
-- *"Run an adversarial Codex review on my uncommitted changes, focusing on edge cases and logic bugs."*
-- *"This training bug has survived two debugging rounds — cross-check hypotheses with Codex before editing."*
-- *"Inspect or continue any Codex thread directly in your terminal anytime with `codex resume <thread_id>`."*
+- *"Open the Codex Collab control panel to check quotas and switch modes."*
+- *"Switch to Codex-First mode to save Antigravity quota."*
+- *"Switch to Quota-Auto mode and implement this feature."*
+- *"Run an adversarial Codex review on my uncommitted changes."*
+- Inspect or continue any Codex session in your terminal anytime with `codex resume <thread_id>`.
 
-### Optional Configuration (Windows)
-- Override the target WSL2 distro via environment variable:
-  ```powershell
-  $env:CODEX_WSL_DISTRO = "Ubuntu-24.04"
-  ```
-- Or pass `-NativeWindows` to `invoke-codex.ps1` if you prefer native Windows `codex` over WSL2.
+### Optional Environment Overrides (Windows)
+- `$env:CODEX_WSL_DISTRO = "Ubuntu-24.04"` — target a specific WSL2 distro instead of the system default.
+- Pass `-NativeWindows` to `invoke-codex.ps1` if you prefer native Windows `codex` over WSL2.
 
 ## Directory Structure
 
 ```text
 .
 ├── plugin.json                              # Antigravity plugin manifest
+├── mcp_config.json                          # Zero-dependency MCP App server declaration
+├── hooks.json                               # Stop hook for automatic rate-limit self-calibration
 ├── assets/logo.svg                          # Plugin card icon
-├── rules/AGENTS.md                          # Task-driven adaptive collaboration rules
-├── tests/test_codex_bridge.py               # Zero-dependency unit tests
+├── rules/AGENTS.md                          # 3-mode adaptive collaboration rules
+├── mcp/
+│   ├── quota_engine.mjs                     # Local Codex & Antigravity telemetry + routing engine
+│   └── server.mjs                           # Pure-Node MCP stdio server + UI host
+├── hooks/
+│   └── track_limit.mjs                      # Passive Stop hook calibrator
+├── ui/
+│   └── dashboard.html                       # Pre-bundled single-file MCP App UI
+├── ui-src/                                  # Readable UI source & esbuild script (dev only)
+├── tests/
+│   ├── test_codex_bridge.py                 # Python stdlib unit tests
+│   └── test_quota_and_mcp.mjs               # Node built-in unit tests
 └── skills/codex-collab/
     ├── SKILL.md                             # Cross-platform delegation runbook
     └── scripts/
@@ -94,6 +95,7 @@ Simply talk naturally to Gemini in Antigravity:
 
 ```bash
 python3 -m unittest discover -s tests -v
+node --test tests/test_quota_and_mcp.mjs
 ```
 
 ## License

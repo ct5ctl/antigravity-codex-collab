@@ -167,7 +167,7 @@ def main() -> int:
             prompt = f.read()
 
     effective_preset = args.preset
-    if not effective_preset and args.mode == "review" and not prompt.strip():
+    if not effective_preset and args.mode == "review" and not prompt.strip() and not (args.uncommitted or args.base or args.commit):
         effective_preset = "review"
 
     if effective_preset:
@@ -199,16 +199,32 @@ def main() -> int:
                 cmd.append("--worktree")
             cmd += common_opts + ["-"]
         elif args.mode == "review":
-            cmd = [codex_bin, "exec", "review"]
-            if args.base:
-                cmd += ["--base", args.base]
-            elif args.commit:
-                cmd += ["--commit", args.commit]
-            elif args.uncommitted or not prompt.strip():
-                cmd.append("--uncommitted")
-            cmd += common_opts
+            # codex-cli forbids combining --uncommitted/--base/--commit with a custom [PROMPT].
+            # When custom instructions or a preset are supplied alongside a diff scope, run
+            # read-only `codex exec` with the scope explicitly stated in the prompt.
+            has_scope = bool(args.base or args.commit or args.uncommitted)
             if prompt.strip():
-                cmd.append("-")
+                scope_note = ""
+                if args.base:
+                    scope_note = f"[REVIEW SCOPE] Inspect changes against base branch '{args.base}' (e.g. git diff {args.base}...HEAD).\n\n"
+                elif args.commit:
+                    scope_note = f"[REVIEW SCOPE] Inspect commit '{args.commit}' (e.g. git show {args.commit}).\n\n"
+                elif args.uncommitted:
+                    scope_note = (
+                        "[REVIEW SCOPE] Inspect all staged, unstaged, and untracked changes in the working tree "
+                        "(run git status, git diff, git diff --cached, and read untracked source files).\n\n"
+                    )
+                prompt = scope_note + prompt
+                cmd = [codex_bin, "exec", "-s", "read-only", "-C", workdir] + common_opts + ["-"]
+            else:
+                cmd = [codex_bin, "exec", "review"]
+                if args.base:
+                    cmd += ["--base", args.base]
+                elif args.commit:
+                    cmd += ["--commit", args.commit]
+                elif has_scope or True:
+                    cmd.append("--uncommitted")
+                cmd += common_opts
         else:  # resume
             cmd = [codex_bin, "exec", "resume"] + common_opts + [args.thread_id.strip(), "-"]
 

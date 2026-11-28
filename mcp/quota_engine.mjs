@@ -1,0 +1,985 @@
+/**
+ * Cross-platform, zero-dependency quota & telemetry engine for Antigravity + OpenAI Codex.
+ *
+ * State files are structurally split to eliminate cross-process write races:
+ * - collab_mode.json        : user-selected mode & plan settings (written by MCP server / CLI)
+ * - collab_calibration.json : automatic Stop-hook rate-limit events & pool ceilings (written by hook)
+ *
+ * Data sources (100% local, zero external polling):
+ * - OpenAI Codex: scans recent ~/.codex/sessions/ files and picks the snapshot with the
+ *   newest rate_limits observation timestamp (checking both Windows and WSL2 on Windows).
+ * - Google Antigravity: scans recent 7-day local `transcript.jsonl` files under
+ *   ~/.gemini/antigravity/brain/ (and cli/ide variants), tracking independent model-family
+ *   quota pools (`gemini` vs. shared `claude_gpt`) and auto-calibrating via the Stop hook.
+ */
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+
+export const VALID_MODES = ["balanced", "codex-first", "quota-auto"];
+
+export const PLAN_BASELINES = Object.freeze({
+  free: {
+    label: "Free",
+    budget5h: 1_500_000,
+    budget7d: 8_000_000,
+  },
+  pro: {
+    label: "Google AI Pro",
+    budget5h: 6_000_000,
+    budget7d: 40_000_000,
+  },
+  ultra: {
+    label: "Google AI Ultra",
+    budget5h: 25_000_000,
+    budget7d: 180_000_000,
+  },
+});
+
+export function isValidPlan(plan) {
+  return typeof plan === "string" && Object.hasOwn(PLAN_BASELINES, plan);
+}
+
+const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+const CODEX_WSL_CACHE_TTL_MS = 15_000;
+
+let wslCodexCache = { fetchedAt: 0, snapshot: null };
+
+export function defaultDataDir() {
+  if (process.env.PLUGIN_DATA) return process.env.PLUGIN_DATA;
+  if (process.env.CODEX_COLLAB_DATA_DIR) return process.env.CODEX_COLLAB_DATA_DIR;
+  return path.join(os.homedir(), ".codex", "antigravity-runs");
+}
+
+export function modeFilePath(dataDir = defaultDataDir()) {
+  return path.join(dataDir, "collab_mode.json");
+}
+
+export function calibrationFilePath(dataDir = defaultDataDir()) {
+  return path.join(dataDir, "collab_calibration.json");
+}
+
+function legacyStateFilePath(dataDir = defaultDataDir()) {
+  return path.join(dataDir, "collab_state.json");
+}
+
+export function defaultModeState() {
+  return {
+    schemaVersion: 3,
+    mode: "balanced",
+    antigravityPlan: "pro",
+    customBudget5h: null,
+    customBudget7d: null,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export function defaultCalibrationState() {
+  return {
+    schemaVersion: 3,
+    autoCalibratedBudget5h: null,
+    autoCalibratedBudget7d: null,
+    poolCalibrations: {},
+    lastRateLimitHitAt: null,
+    lastRateLimitPool: null,
+    rateLimitHits: [],
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export function defaultState() {
+  return {
+    ...defaultModeState(),
+    ...defaultCalibrationState(),
+  };
+}
+
+function readJsonSafe(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeJsonAtomic(filePath, obj) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 7)}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", "utf8");
+  try {
+    fs.renameSync(tmp, filePath);
+  } catch {
+    fs.copyFileSync(tmp, filePath);
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+}
+
+export function loadModeState(dataDir = defaultDataDir()) {
+  const base = defaultModeState();
+  const raw = readJsonSafe(modeFilePath(dataDir)) || readJsonSafe(legacyStateFilePath(dataDir));
+  if (!raw) return base;
+  const merged = {
+    ...base,
+    mode: VALID_MODES.includes(raw.mode) ? raw.mode : base.mode,
+    antigravityPlan: isValidPlan(raw.antigravityPlan) ? raw.antigravityPlan : base.antigravityPlan,
+    customBudget5h: typeof raw.customBudget5h === "number" ? raw.customBudget5h : null,
+    customBudget7d: typeof raw.customBudget7d === "number" ? raw.customBudget7d : null,
+    updatedAt: raw.updatedAt || base.updatedAt,
+  };
+  return merged;
+}
+
+export function saveModeState(partial, dataDir = defaultDataDir()) {
+  const cur = loadModeState(dataDir);
+  const next = {
+    ...cur,
+    ...partial,
+    schemaVersion: 3,
+    mode: VALID_MODES.includes(partial?.mode ?? cur.mode) ? (partial?.mode ?? cur.mode) : "balanced",
+    antigravityPlan: isValidPlan(partial?.antigravityPlan ?? cur.antigravityPlan)
+      ? (partial?.antigravityPlan ?? cur.antigravityPlan)
+      : "pro",
+    updatedAt: new Date().toISOString(),
+  };
+  writeJsonAtomic(modeFilePath(dataDir), next);
+  return next;
+}
+
+export function loadCalibrationState(dataDir = defaultDataDir()) {
+  const base = defaultCalibrationState();
+  const raw = readJsonSafe(calibrationFilePath(dataDir)) || readJsonSafe(legacyStateFilePath(dataDir));
+  if (!raw) return base;
+  return {
+    ...base,
+    autoCalibratedBudget5h:
+      typeof raw.autoCalibratedBudget5h === "number" ? raw.autoCalibratedBudget5h : null,
+    autoCalibratedBudget7d:
+      typeof raw.autoCalibratedBudget7d === "number" ? raw.autoCalibratedBudget7d : null,
+    poolCalibrations:
+      raw.poolCalibrations && typeof raw.poolCalibrations === "object" && !Array.isArray(raw.poolCalibrations)
+        ? raw.poolCalibrations
+        : {},
+    lastRateLimitHitAt: typeof raw.lastRateLimitHitAt === "string" ? raw.lastRateLimitHitAt : null,
+    lastRateLimitPool: typeof raw.lastRateLimitPool === "string" ? raw.lastRateLimitPool : null,
+    rateLimitHits: Array.isArray(raw.rateLimitHits) ? raw.rateLimitHits : [],
+    updatedAt: raw.updatedAt || base.updatedAt,
+  };
+}
+
+export function saveCalibrationState(partial, dataDir = defaultDataDir()) {
+  const cur = loadCalibrationState(dataDir);
+  const next = {
+    ...cur,
+    ...partial,
+    schemaVersion: 3,
+    updatedAt: new Date().toISOString(),
+  };
+  writeJsonAtomic(calibrationFilePath(dataDir), next);
+  return next;
+}
+
+export function resetCalibrationState(dataDir = defaultDataDir()) {
+  const fresh = defaultCalibrationState();
+  writeJsonAtomic(calibrationFilePath(dataDir), fresh);
+  // Also clear legacy custom budgets from mode state if present
+  saveModeState({ customBudget5h: null, customBudget7d: null }, dataDir);
+  return fresh;
+}
+
+/** Combined read view of mode settings + calibration telemetry. */
+export function loadState(dataDir = defaultDataDir()) {
+  return {
+    ...loadModeState(dataDir),
+    ...loadCalibrationState(dataDir),
+  };
+}
+
+export function setMode(mode, dataDir = defaultDataDir()) {
+  if (!VALID_MODES.includes(mode)) {
+    throw new Error(`Invalid mode '${mode}'. Expected one of: ${VALID_MODES.join(", ")}`);
+  }
+  saveModeState({ mode }, dataDir);
+  return loadState(dataDir);
+}
+
+/**
+ * Antigravity maintains independent quota pools for Gemini vs. shared Claude/GPT models.
+ */
+export function getModelPool(modelName) {
+  const m = String(modelName || "").toLowerCase();
+  if (
+    m.includes("claude") ||
+    m.includes("opus") ||
+    m.includes("sonnet") ||
+    m.includes("haiku") ||
+    m.includes("gpt") ||
+    m.includes("o1") ||
+    m.includes("o3") ||
+    m.includes("codex")
+  ) {
+    return "claude_gpt";
+  }
+  return "gemini";
+}
+
+export function getModelWeight(modelName) {
+  const m = String(modelName || "").toLowerCase();
+  if (!m || m === "unknown") return 1.0;
+  if (m.includes("opus")) return 2.2;
+  if (m.includes("xhigh") || m.includes("ultra") || m.includes("astra")) return 1.7;
+  if (m.includes("high") && !m.includes("hydrogen") && !m.includes("flash")) return 1.3;
+  if (m.includes("flash") || m.includes("lite") || m.includes("hydrogen") || m.includes("luna")) {
+    return 0.35;
+  }
+  if (m.includes("sonnet") || m.includes("low")) return 0.8;
+  return 1.0;
+}
+
+export function computeWeightedTokens(inputTokens, cacheReadTokens, outputTokens, modelName) {
+  const inp = Math.max(0, Number(inputTokens) || 0);
+  const cached = Math.max(0, Number(cacheReadTokens) || 0);
+  const out = Math.max(0, Number(outputTokens) || 0);
+  const base = inp * 1.0 + cached * 0.1 + out * 5.0;
+  return Math.round(base * getModelWeight(modelName));
+}
+
+function collectJsonlFilesRecent(rootDir, maxAgeMs, maxFiles = 120, nowMs = Date.now()) {
+  if (!rootDir || !fs.existsSync(rootDir)) return [];
+  const cutoff = nowMs - maxAgeMs;
+  const results = [];
+
+  function walk(dir, depth) {
+    if (depth > 4) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (ent.isFile() && ent.name.endsWith(".jsonl")) {
+        try {
+          const st = fs.statSync(full);
+          if (st.mtimeMs >= cutoff) {
+            results.push({ path: full, mtimeMs: st.mtimeMs });
+          }
+        } catch {
+          // ignore unreadable files
+        }
+      }
+    }
+  }
+
+  walk(rootDir, 0);
+  results.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return results.slice(0, maxFiles);
+}
+
+export function parseCodexRateLimitFromText(text, sourceLabel = "local") {
+  const lines = text.split(/\r?\n/);
+  let best = null;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (!line || !line.includes("rate_limits")) continue;
+    try {
+      const obj = JSON.parse(line);
+      const rl = obj?.payload?.rate_limits || obj?.rate_limits;
+      if (!rl || (!rl.primary && !rl.secondary)) continue;
+      const tsMs = obj.timestamp ? Date.parse(obj.timestamp) : NaN;
+      const observedAtMs = Number.isFinite(tsMs) ? tsMs : 0;
+      const snap = {
+        source: sourceLabel,
+        observedAt: observedAtMs > 0 ? new Date(observedAtMs).toISOString() : new Date().toISOString(),
+        observedAtMs,
+        planType: rl.plan_type || "unknown",
+        primary: rl.primary
+          ? {
+              usedPercent: Number(rl.primary.used_percent ?? 0),
+              remainingPercent: Math.max(0, Math.min(100, 100 - Number(rl.primary.used_percent ?? 0))),
+              windowMinutes: Number(rl.primary.window_minutes ?? 300),
+              resetsAt: rl.primary.resets_at ? Number(rl.primary.resets_at) * 1000 : null,
+            }
+          : null,
+        secondary: rl.secondary
+          ? {
+              usedPercent: Number(rl.secondary.used_percent ?? 0),
+              remainingPercent: Math.max(0, Math.min(100, 100 - Number(rl.secondary.used_percent ?? 0))),
+              windowMinutes: Number(rl.secondary.window_minutes ?? 10080),
+              resetsAt: rl.secondary.resets_at ? Number(rl.secondary.resets_at) * 1000 : null,
+            }
+          : null,
+        credits: rl.credits || null,
+      };
+      if (!best || snap.observedAtMs > best.observedAtMs) {
+        best = snap;
+      }
+      if (observedAtMs > 0) break;
+    } catch {
+      // ignore malformed lines
+    }
+  }
+  return best;
+}
+
+function readLatestCodexFromDir(sessionsDir, sourceLabel, nowMs = Date.now()) {
+  const files = collectJsonlFilesRecent(sessionsDir, 14 * 24 * 60 * 60 * 1000, 15, nowMs);
+  let best = null;
+  for (const f of files) {
+    if (best && best.observedAtMs > 0 && f.mtimeMs < best.observedAtMs - 5_000) {
+      break;
+    }
+    try {
+      const st = fs.statSync(f.path);
+      const readSize = Math.min(st.size, 512 * 1024);
+      const fd = fs.openSync(f.path, "r");
+      const buf = Buffer.alloc(readSize);
+      fs.readSync(fd, buf, 0, readSize, Math.max(0, st.size - readSize));
+      fs.closeSync(fd);
+      const parsed = parseCodexRateLimitFromText(buf.toString("utf8"), sourceLabel);
+      if (parsed && (!best || (parsed.observedAtMs || 0) > (best.observedAtMs || 0))) {
+        best = parsed;
+      }
+    } catch {
+      // continue scanning
+    }
+  }
+  return best;
+}
+
+function readLatestCodexFromWsl(nowMs = Date.now()) {
+  if (process.platform !== "win32") return null;
+  if (nowMs - wslCodexCache.fetchedAt < CODEX_WSL_CACHE_TTL_MS) {
+    return wslCodexCache.snapshot;
+  }
+
+  const distro = process.env.CODEX_WSL_DISTRO || "";
+  const wslArgs = distro ? ["-d", distro] : [];
+  const pyOneLiner = [
+    "import datetime, json, os, pathlib",
+    "root = pathlib.Path(os.environ.get('CODEX_HOME') or (pathlib.Path.home() / '.codex')) / 'sessions'",
+    "files = sorted(root.rglob('*.jsonl'), key=lambda p: p.stat().st_mtime, reverse=True)[:15] if root.exists() else []",
+    "best = None; best_ts = -1.0",
+    "for p in files:",
+    "  if best_ts > 0 and p.stat().st_mtime < best_ts - 5.0: break",
+    "  try: lines = p.read_text(encoding='utf-8', errors='replace').splitlines()",
+    "  except Exception: continue",
+    "  for ln in reversed(lines):",
+    "    if 'rate_limits' in ln:",
+    "      try:",
+    "        d = json.loads(ln)",
+    "        rl = (d.get('payload') or {}).get('rate_limits') or d.get('rate_limits')",
+    "        if rl and (rl.get('primary') or rl.get('secondary')):",
+    "          ts_s = d.get('timestamp') or ''",
+    "          ts_v = datetime.datetime.fromisoformat(ts_s.replace('Z', '+00:00')).timestamp() if ts_s else 0.0",
+    "          if ts_v > best_ts: best_ts = ts_v; best = {'timestamp': ts_s, 'rate_limits': rl}",
+    "          break",
+    "      except Exception: pass",
+    "print(json.dumps(best) if best else '')",
+  ].join("\n");
+
+  try {
+    const out = execFileSync("wsl.exe", [...wslArgs, "--", "python3", "-c", pyOneLiner], {
+      encoding: "utf8",
+      timeout: 6000,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (!out) {
+      wslCodexCache = { fetchedAt: nowMs, snapshot: null };
+      return null;
+    }
+    const parsed = parseCodexRateLimitFromText(out, "wsl2");
+    wslCodexCache = { fetchedAt: nowMs, snapshot: parsed };
+    return parsed;
+  } catch {
+    wslCodexCache = { fetchedAt: nowMs, snapshot: null };
+    return null;
+  }
+}
+
+export function normalizeCodexSnapshot(raw, nowMs = Date.now()) {
+  if (!raw) {
+    return {
+      available: false,
+      source: null,
+      observedAt: null,
+      planType: "unknown",
+      primary: null,
+      secondary: null,
+    };
+  }
+
+  const normalizeWindow = (win) => {
+    if (!win) return null;
+    const resetsAt = win.resetsAt;
+    const expired = Boolean(resetsAt && resetsAt <= nowMs);
+    const usedPercent = expired ? 0 : Math.max(0, Math.min(100, Number(win.usedPercent) || 0));
+    const remainingPercent = Math.max(0, Math.min(100, 100 - usedPercent));
+    let hoursUntilReset = null;
+    if (resetsAt && !expired) {
+      // Preserve a small positive floor while before reset; when expired, next reset is unknown (null)
+      hoursUntilReset = Math.max(0.01, Number(((resetsAt - nowMs) / 3_600_000).toFixed(2)));
+    }
+    return {
+      usedPercent: Number(usedPercent.toFixed(1)),
+      remainingPercent: Number(remainingPercent.toFixed(1)),
+      windowMinutes: win.windowMinutes,
+      resetsAt: resetsAt ? new Date(resetsAt).toISOString() : null,
+      resetsAtMs: resetsAt,
+      hoursUntilReset,
+      expired,
+    };
+  };
+
+  return {
+    available: true,
+    source: raw.source,
+    observedAt: raw.observedAt,
+    planType: raw.planType,
+    primary: normalizeWindow(raw.primary),
+    secondary: normalizeWindow(raw.secondary),
+  };
+}
+
+export function readCodexQuota({ sessionsDir = null, includeWsl = true, nowMs = Date.now() } = {}) {
+  const candidates = [];
+  const localDir =
+    sessionsDir || path.join(process.env.CODEX_HOME || path.join(os.homedir(), ".codex"), "sessions");
+  const localSnap = readLatestCodexFromDir(
+    localDir,
+    process.platform === "win32" ? "windows" : "local",
+    nowMs
+  );
+  if (localSnap) candidates.push(localSnap);
+
+  if (includeWsl && process.platform === "win32" && !sessionsDir) {
+    const wslSnap = readLatestCodexFromWsl(nowMs);
+    if (wslSnap) candidates.push(wslSnap);
+  }
+
+  candidates.sort((a, b) => (b.observedAtMs || 0) - (a.observedAtMs || 0));
+  return normalizeCodexSnapshot(candidates[0] || null, nowMs);
+}
+
+export function getAntigravityBrainRoots(explicitRoots = null) {
+  if (Array.isArray(explicitRoots) && explicitRoots.length > 0) return explicitRoots;
+  const geminiRoot = path.join(os.homedir(), ".gemini");
+  return [
+    path.join(geminiRoot, "antigravity", "brain"),
+    path.join(geminiRoot, "antigravity-cli", "brain"),
+    path.join(geminiRoot, "antigravity-ide", "brain"),
+  ].filter((p) => fs.existsSync(p));
+}
+
+function createEmptyPoolAcc() {
+  return {
+    calls5h: 0,
+    calls7d: 0,
+    weighted5h: 0,
+    weighted7d: 0,
+    rawTokens5h: 0,
+    rawTokens7d: 0,
+    earliest5hMs: null,
+    earliest7dMs: null,
+  };
+}
+
+function finalizePoolUsage(acc, { budget5h, budget7d, inCooldown, nowMs }) {
+  let used5hPct = Math.min(100, (acc.weighted5h / Math.max(1, budget5h)) * 100);
+  if (inCooldown && used5hPct < 92) used5hPct = 92;
+  const used7dPct = Math.min(100, (acc.weighted7d / Math.max(1, budget7d)) * 100);
+
+  const hoursUntil5hRelease =
+    acc.earliest5hMs !== null
+      ? Math.max(0.01, Number(((acc.earliest5hMs + FIVE_HOURS_MS - nowMs) / 3_600_000).toFixed(2)))
+      : null;
+  const hoursUntil7dRelease =
+    acc.earliest7dMs !== null
+      ? Math.max(0.01, Number(((acc.earliest7dMs + SEVEN_DAYS_MS - nowMs) / 3_600_000).toFixed(2)))
+      : null;
+
+  return {
+    window5h: {
+      calls: acc.calls5h,
+      weightedTokens: acc.weighted5h,
+      rawTokens: acc.rawTokens5h,
+      budgetWeightedTokens: budget5h,
+      usedPercent: Number(used5hPct.toFixed(1)),
+      remainingPercent: Number(Math.max(0, 100 - used5hPct).toFixed(1)),
+      hoursUntilNextRelease: hoursUntil5hRelease,
+    },
+    window7d: {
+      calls: acc.calls7d,
+      weightedTokens: acc.weighted7d,
+      rawTokens: acc.rawTokens7d,
+      budgetWeightedTokens: budget7d,
+      usedPercent: Number(used7dPct.toFixed(1)),
+      remainingPercent: Number(Math.max(0, 100 - used7dPct).toFixed(1)),
+      hoursUntilNextRelease: hoursUntil7dRelease,
+    },
+  };
+}
+
+export function readAntigravityUsage({ brainRoots = null, state = null, nowMs = Date.now() } = {}) {
+  const st = state || loadState();
+  const roots = getAntigravityBrainRoots(brainRoots);
+  const cutoff7d = nowMs - SEVEN_DAYS_MS;
+  const cutoff5h = nowMs - FIVE_HOURS_MS;
+
+  const poolAccs = {
+    gemini: createEmptyPoolAcc(),
+    claude_gpt: createEmptyPoolAcc(),
+  };
+  const byModel7d = new Map();
+  let scannedConversations = 0;
+
+  for (const root of roots) {
+    let convDirs;
+    try {
+      convDirs = fs.readdirSync(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of convDirs) {
+      if (!ent.isDirectory()) continue;
+      const logPath = path.join(root, ent.name, ".system_generated", "logs", "transcript.jsonl");
+      let stat;
+      try {
+        stat = fs.statSync(logPath);
+      } catch {
+        continue;
+      }
+      if (stat.mtimeMs < cutoff7d) continue;
+      scannedConversations++;
+
+      let content;
+      try {
+        content = fs.readFileSync(logPath, "utf8");
+      } catch {
+        continue;
+      }
+
+      for (const line of content.split(/\r?\n/)) {
+        if (!line || !line.includes("PLANNER_RESPONSE")) continue;
+        let rec;
+        try {
+          rec = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (rec.type !== "PLANNER_RESPONSE" || !rec.created_at) continue;
+        const tsMs = Date.parse(rec.created_at);
+        if (!Number.isFinite(tsMs) || tsMs < cutoff7d || tsMs > nowMs + 60_000) continue;
+
+        const model = rec.model || "unknown";
+        const poolName = getModelPool(model);
+        const acc = poolAccs[poolName] || poolAccs.gemini;
+        const inp = Number(rec.input_tokens) || 0;
+        const cached = Number(rec.cache_read_tokens) || 0;
+        const out = Number(rec.output_tokens) || 0;
+        const weighted = computeWeightedTokens(inp, cached, out, model);
+        const rawTok = inp + cached + out;
+
+        acc.calls7d++;
+        acc.weighted7d += weighted;
+        acc.rawTokens7d += rawTok;
+        if (acc.earliest7dMs === null || tsMs < acc.earliest7dMs) acc.earliest7dMs = tsMs;
+
+        const curM = byModel7d.get(model) || { model, pool: poolName, calls: 0, weightedTokens: 0 };
+        curM.calls += 1;
+        curM.weightedTokens += weighted;
+        byModel7d.set(model, curM);
+
+        if (tsMs >= cutoff5h) {
+          acc.calls5h++;
+          acc.weighted5h += weighted;
+          acc.rawTokens5h += rawTok;
+          if (acc.earliest5hMs === null || tsMs < acc.earliest5hMs) acc.earliest5hMs = tsMs;
+        }
+      }
+    }
+  }
+
+  const safePlan = isValidPlan(st.antigravityPlan) ? st.antigravityPlan : "pro";
+  const planDef = PLAN_BASELINES[safePlan];
+  const recentHitMs = st.lastRateLimitHitAt ? Date.parse(st.lastRateLimitHitAt) : null;
+  const hitFresh = Boolean(recentHitMs && nowMs - recentHitMs < 45 * 60 * 1000);
+  const hitPool = st.lastRateLimitPool || "gemini";
+
+  const getPoolBudgets = (poolName) => {
+    const cal = st.poolCalibrations?.[poolName] || {};
+    const legacy5h = poolName === "gemini" ? st.autoCalibratedBudget5h : null;
+    const legacy7d = poolName === "gemini" ? st.autoCalibratedBudget7d : null;
+    const budget5h =
+      (poolName === "gemini" ? st.customBudget5h : null) || cal.budget5h || legacy5h || planDef.budget5h;
+    const budget7d =
+      (poolName === "gemini" ? st.customBudget7d : null) || cal.budget7d || legacy7d || planDef.budget7d;
+    return { budget5h, budget7d };
+  };
+
+  const geminiBudgets = getPoolBudgets("gemini");
+  const claudeGptBudgets = getPoolBudgets("claude_gpt");
+
+  const geminiInCooldown = hitFresh && hitPool === "gemini";
+  const claudeGptInCooldown = hitFresh && hitPool === "claude_gpt";
+
+  const pools = {
+    gemini: finalizePoolUsage(poolAccs.gemini, { ...geminiBudgets, inCooldown: geminiInCooldown, nowMs }),
+    claude_gpt: finalizePoolUsage(poolAccs.claude_gpt, {
+      ...claudeGptBudgets,
+      inCooldown: claudeGptInCooldown,
+      nowMs,
+    }),
+  };
+
+  const hasGeminiCal = Boolean(
+    st.poolCalibrations?.gemini?.budget5h ||
+      st.poolCalibrations?.gemini?.budget7d ||
+      st.autoCalibratedBudget5h ||
+      st.autoCalibratedBudget7d
+  );
+
+  const topModels7d = Array.from(byModel7d.values())
+    .sort((a, b) => b.weightedTokens - a.weightedTokens)
+    .slice(0, 4);
+
+  return {
+    plan: safePlan,
+    planLabel: planDef.label,
+    primaryPool: "gemini",
+    calibrationSource: st.customBudget5h || st.customBudget7d
+      ? "custom"
+      : hasGeminiCal
+        ? "auto-calibrated"
+        : "plan-default",
+    scannedConversations,
+    inRecentCooldown: geminiInCooldown,
+    lastRateLimitHitAt: st.lastRateLimitHitAt,
+    lastRateLimitPool: st.lastRateLimitPool,
+    window5h: pools.gemini.window5h,
+    window7d: pools.gemini.window7d,
+    pools,
+    topModels7d,
+  };
+}
+
+export function computeRoutingRecommendation(mode, codex, antigravity) {
+  if (mode === "balanced") {
+    return {
+      activeMode: "balanced",
+      effectiveStrategy: "balanced",
+      preferredExecutor: "task-fit",
+      thinDispatch: false,
+      suggestedCodexTier: "gpt-6.2-sol (medium/high) or gpt-6.2-astra for core algorithms",
+      reason: "Balanced mode active: route strictly by task complexity and quality fit.",
+      codexHeadroomPerHour: null,
+      antigravityHeadroomPerHour: null,
+    };
+  }
+
+  if (mode === "codex-first") {
+    const codexBlocked =
+      codex?.available &&
+      ((codex.primary && codex.primary.usedPercent >= 95) ||
+        (codex.secondary && codex.secondary.usedPercent >= 95));
+    if (codexBlocked) {
+      return {
+        activeMode: "codex-first",
+        effectiveStrategy: "gemini-fallback",
+        preferredExecutor: "gemini",
+        thinDispatch: false,
+        suggestedCodexTier: "gpt-6-luna (medium) — Codex near limit",
+        reason: "Codex-First is enabled, but Codex is >=95% used. Temporarily fall back to Gemini until Codex resets.",
+        codexHeadroomPerHour: 0,
+        antigravityHeadroomPerHour: null,
+      };
+    }
+    return {
+      activeMode: "codex-first",
+      effectiveStrategy: "codex-first-thin-dispatch",
+      preferredExecutor: "codex",
+      thinDispatch: true,
+      suggestedCodexTier: "gpt-6.2-sol (medium) for standard tasks, gpt-6.2-astra (medium/high) for heavy tasks",
+      reason: "Codex-First (Thin Dispatch) active: offload medium+ tasks (>1 file / >30 lines / multi-step debug) to Codex; keep Gemini lean.",
+      codexHeadroomPerHour: null,
+      antigravityHeadroomPerHour: null,
+    };
+  }
+
+  // mode === "quota-auto"
+  const ag5Used = antigravity?.window5h?.usedPercent ?? 0;
+  const ag5Rem = antigravity?.window5h?.remainingPercent ?? Math.max(0, 100 - ag5Used);
+  const ag7Used = antigravity?.window7d?.usedPercent ?? 0;
+  const ag7Rem = antigravity?.window7d?.remainingPercent ?? Math.max(0, 100 - ag7Used);
+  const ag7Hrs = Math.max(antigravity?.window7d?.hoursUntilNextRelease ?? 168, 6);
+
+  const cxAvail = Boolean(codex?.available);
+  const cx5Used = codex?.primary?.usedPercent ?? 0;
+  const cx5Rem = codex?.primary?.remainingPercent ?? Math.max(0, 100 - cx5Used);
+  const cx7Used = codex?.secondary?.usedPercent ?? 0;
+  const cx7Rem = codex?.secondary?.remainingPercent ?? Math.max(0, 100 - cx7Used);
+  // Expired weekly window means fresh 7-day cycle (168h default), NEVER an imminent 6h reset!
+  const cx7Hrs = codex?.secondary?.expired
+    ? 168
+    : Math.max(codex?.secondary?.hoursUntilReset ?? 168, 6);
+
+  const agHeadroom = Number((ag7Rem / ag7Hrs).toFixed(2));
+  const cxHeadroom = cxAvail ? Number((cx7Rem / cx7Hrs).toFixed(2)) : null;
+
+  const agTight = Boolean(antigravity?.inRecentCooldown || ag5Used >= 85 || ag7Used >= 90);
+  const cxTight = Boolean(cxAvail && (cx5Used >= 85 || cx7Used >= 90));
+
+  // Both sides constrained: compare EFFECTIVE minimum margin across BOTH 5h and 7d windows
+  if (agTight && cxTight) {
+    const agEffRem = Math.min(ag5Rem, ag7Rem);
+    const cxEffRem = Math.min(cx5Rem, cx7Rem);
+
+    if (agEffRem <= 5 && cxEffRem <= 5) {
+      return {
+        activeMode: "quota-auto",
+        effectiveStrategy: "both-constrained",
+        preferredExecutor: agEffRem >= cxEffRem ? "gemini" : "codex",
+        thinDispatch: false,
+        suggestedCodexTier: "gpt-6-luna (low/medium) — both sides near limit",
+        reason: `Both sides are near limit (Gemini min margin ${agEffRem}%, Codex min margin ${cxEffRem}%). Keep tasks minimal or wait for the sooner window reset.`,
+        codexHeadroomPerHour: cxHeadroom,
+        antigravityHeadroomPerHour: agHeadroom,
+      };
+    }
+    if (cxEffRem > agEffRem && cxEffRem > 5) {
+      return {
+        activeMode: "quota-auto",
+        effectiveStrategy: "codex-first-thin-dispatch",
+        preferredExecutor: "codex",
+        thinDispatch: true,
+        suggestedCodexTier: "gpt-6-luna (medium) or gpt-6.2-sol (low)",
+        reason: `Both sides are tight, but Codex has more effective margin (${cxEffRem}% vs Gemini ${agEffRem}%). Use light Codex Thin Dispatch.`,
+        codexHeadroomPerHour: cxHeadroom,
+        antigravityHeadroomPerHour: agHeadroom,
+      };
+    }
+    return {
+      activeMode: "quota-auto",
+      effectiveStrategy: "gemini-primary-light-review",
+      preferredExecutor: "gemini",
+      thinDispatch: false,
+      suggestedCodexTier: "gpt-6-luna (medium) or gpt-6.2-sol (low)",
+      reason: `Both sides are tight, with Gemini retaining more effective margin (${agEffRem}% vs Codex ${cxEffRem}%). Use lean Gemini steps with lightweight Codex checks.`,
+      codexHeadroomPerHour: cxHeadroom,
+      antigravityHeadroomPerHour: agHeadroom,
+    };
+  }
+
+  if (agTight && !cxTight && cxAvail) {
+    return {
+      activeMode: "quota-auto",
+      effectiveStrategy: "codex-first-thin-dispatch",
+      preferredExecutor: "codex",
+      thinDispatch: true,
+      suggestedCodexTier: "gpt-6.2-sol (medium/high)",
+      reason: `Antigravity Gemini pool pressure is high (5h ${ag5Used}%, 7d ${ag7Used}%). Auto-shifting to Codex-First Thin Dispatch.`,
+      codexHeadroomPerHour: cxHeadroom,
+      antigravityHeadroomPerHour: agHeadroom,
+    };
+  }
+
+  if (cxTight && !agTight) {
+    return {
+      activeMode: "quota-auto",
+      effectiveStrategy: "gemini-primary-light-review",
+      preferredExecutor: "gemini",
+      thinDispatch: false,
+      suggestedCodexTier: "gpt-6-luna (medium) or gpt-6.2-sol (low)",
+      reason: `Codex quota pressure is high (5h ${cx5Used}%, 7d ${cx7Used}%). Auto-shifting to Gemini primary coding with lightweight Codex reviews.`,
+      codexHeadroomPerHour: cxHeadroom,
+      antigravityHeadroomPerHour: agHeadroom,
+    };
+  }
+
+  if (cxAvail && cxHeadroom !== null) {
+    if (cxHeadroom >= agHeadroom * 1.35 && cx7Rem >= 15) {
+      return {
+        activeMode: "quota-auto",
+        effectiveStrategy: "codex-first-thin-dispatch",
+        preferredExecutor: "codex",
+        thinDispatch: true,
+        suggestedCodexTier: "gpt-6.2-sol (medium/high)",
+        reason: `Codex has higher burn headroom (${cxHeadroom}%/h vs Gemini ${agHeadroom}%/h — ${cx7Rem}% left, resets in ${codex.secondary?.hoursUntilReset ?? "?"}h). Favoring Codex Thin Dispatch.`,
+        codexHeadroomPerHour: cxHeadroom,
+        antigravityHeadroomPerHour: agHeadroom,
+      };
+    }
+    if (agHeadroom >= cxHeadroom * 1.35 && ag7Rem >= 15) {
+      return {
+        activeMode: "quota-auto",
+        effectiveStrategy: "gemini-primary-codex-review",
+        preferredExecutor: "gemini",
+        thinDispatch: false,
+        suggestedCodexTier: "gpt-6.2-sol (medium)",
+        reason: `Antigravity Gemini pool has higher burn headroom (${agHeadroom}%/h vs Codex ${cxHeadroom}%/h). Favoring Gemini implementation + Codex adversarial review.`,
+        codexHeadroomPerHour: cxHeadroom,
+        antigravityHeadroomPerHour: agHeadroom,
+      };
+    }
+  }
+
+  return {
+    activeMode: "quota-auto",
+    effectiveStrategy: "balanced",
+    preferredExecutor: "task-fit",
+    thinDispatch: false,
+    suggestedCodexTier: "gpt-6.2-sol (medium/high)",
+    reason: cxAvail
+      ? `Both sides have balanced headroom (Codex ${cxHeadroom}%/h vs Gemini ${agHeadroom}%/h). Using balanced task-fit routing.`
+      : "No recent Codex session snapshot yet; using balanced routing until first Codex run records live rate limits.",
+    codexHeadroomPerHour: cxHeadroom,
+    antigravityHeadroomPerHour: agHeadroom,
+  };
+}
+
+export function getDashboardSnapshot({
+  dataDir = defaultDataDir(),
+  codexSessionsDir = null,
+  brainRoots = null,
+  includeWsl = true,
+  nowMs = Date.now(),
+} = {}) {
+  const state = loadState(dataDir);
+  const codex = readCodexQuota({ sessionsDir: codexSessionsDir, includeWsl, nowMs });
+  const antigravity = readAntigravityUsage({ brainRoots, state, nowMs });
+  const recommendation = computeRoutingRecommendation(state.mode, codex, antigravity);
+
+  return {
+    generatedAt: new Date(nowMs).toISOString(),
+    mode: state.mode,
+    availableModes: VALID_MODES,
+    codex,
+    antigravity,
+    recommendation,
+    settings: {
+      antigravityPlan: state.antigravityPlan,
+      customBudget5h: state.customBudget5h,
+      customBudget7d: state.customBudget7d,
+      autoCalibratedBudget5h: state.autoCalibratedBudget5h,
+      autoCalibratedBudget7d: state.autoCalibratedBudget7d,
+      poolCalibrations: state.poolCalibrations,
+    },
+  };
+}
+
+export function classifyLimitWindow(errorMessage) {
+  const text = String(errorMessage || "").toLowerCase();
+  if (/(weekly|7[\s-]?day|7d\b|week\s+limit)/i.test(text)) return "7d";
+  if (/(5[\s-]?hour|5h\b|hourly|short[\s-]?window|per[\s-]?hour)/i.test(text)) return "5h";
+  return "auto";
+}
+
+/**
+ * Writes ONLY to collab_calibration.json — never touches collab_mode.json —
+ * making concurrent mode-switch clobbering structurally impossible.
+ */
+export function recordRateLimitEvent(
+  { errorMessage = "", modelName = "", nowMs = Date.now() } = {},
+  { dataDir = defaultDataDir(), brainRoots = null } = {}
+) {
+  const state = loadState(dataDir);
+  const usage = readAntigravityUsage({ brainRoots, state, nowMs });
+  const poolName = getModelPool(modelName);
+  const poolUsage = usage.pools?.[poolName] || usage.pools.gemini;
+  const windowHint = classifyLimitWindow(errorMessage);
+
+  const calState = loadCalibrationState(dataDir);
+  const hitAt = new Date(nowMs).toISOString();
+  calState.lastRateLimitHitAt = hitAt;
+  calState.lastRateLimitPool = poolName;
+  calState.rateLimitHits = [
+    ...(calState.rateLimitHits || []).slice(-19),
+    {
+      at: hitAt,
+      pool: poolName,
+      windowHint,
+      model: modelName || "unknown",
+      weighted5h: poolUsage.window5h.weightedTokens,
+      weighted7d: poolUsage.window7d.weightedTokens,
+      errorPreview: String(errorMessage || "").slice(0, 160),
+    },
+  ];
+
+  const poolCal = { ...(calState.poolCalibrations?.[poolName] || {}) };
+
+  const calibrate5h = () => {
+    if (poolUsage.window5h.weightedTokens >= 800_000) {
+      const observed = Math.round(poolUsage.window5h.weightedTokens * 1.05);
+      poolCal.budget5h = poolCal.budget5h ? Math.round(poolCal.budget5h * 0.5 + observed * 0.5) : observed;
+      if (poolName === "gemini") calState.autoCalibratedBudget5h = poolCal.budget5h;
+    }
+  };
+  const calibrate7d = () => {
+    if (poolUsage.window7d.weightedTokens >= 2_000_000) {
+      const observed7 = Math.round(poolUsage.window7d.weightedTokens * 1.05);
+      poolCal.budget7d = poolCal.budget7d ? Math.round(poolCal.budget7d * 0.5 + observed7 * 0.5) : observed7;
+      if (poolName === "gemini") calState.autoCalibratedBudget7d = poolCal.budget7d;
+    }
+  };
+
+  if (windowHint === "7d") {
+    calibrate7d();
+  } else if (windowHint === "5h") {
+    calibrate5h();
+  } else {
+    if (poolUsage.window5h.weightedTokens >= 800_000) {
+      calibrate5h();
+    } else if (poolUsage.window7d.weightedTokens >= 5_000_000) {
+      calibrate7d();
+    }
+  }
+
+  calState.poolCalibrations = { ...(calState.poolCalibrations || {}), [poolName]: poolCal };
+  saveCalibrationState(calState, dataDir);
+  return loadState(dataDir);
+}
+
+export function formatSnapshotSummaryText(snap) {
+  const cx = snap.codex;
+  const ag = snap.antigravity;
+  const rec = snap.recommendation;
+
+  const cx5Reset = cx.primary?.expired
+    ? "fresh window"
+    : cx.primary?.hoursUntilReset != null
+      ? `resets in ${cx.primary.hoursUntilReset}h`
+      : "reset unknown";
+  const cx7Reset = cx.secondary?.expired
+    ? "fresh window"
+    : cx.secondary?.hoursUntilReset != null
+      ? `resets in ${cx.secondary.hoursUntilReset}h`
+      : "reset unknown";
+
+  const cxPart = cx.available
+    ? `Codex (${cx.planType}, src=${cx.source}): 5h ${cx.primary?.remainingPercent ?? "?"}% left (${cx5Reset}) | 7d ${cx.secondary?.remainingPercent ?? "?"}% left (${cx7Reset})`
+    : "Codex: no recent local session rate_limits snapshot yet";
+
+  const cgCalls7d = ag.pools?.claude_gpt?.window7d?.calls || 0;
+  const cgNote = cgCalls7d > 0 ? ` [Claude/GPT shared pool tracked separately: ${cgCalls7d} calls/7d]` : "";
+  const agPart = `Antigravity Gemini pool (${ag.planLabel}, ${ag.calibrationSource}): 5h ~${ag.window5h.remainingPercent}% left (${ag.window5h.calls} calls) | 7d ~${ag.window7d.remainingPercent}% left (${ag.window7d.calls} calls)${cgNote}`;
+
+  return [
+    `Mode: ${snap.mode} | Effective strategy: ${rec.effectiveStrategy} (thinDispatch=${rec.thinDispatch})`,
+    cxPart,
+    agPart,
+    `Recommendation: ${rec.reason}`,
+    `Suggested Codex tier: ${rec.suggestedCodexTier}`,
+  ].join("\n");
+}

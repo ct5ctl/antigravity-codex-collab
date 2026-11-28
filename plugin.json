@@ -1,8 +1,8 @@
 {
   "name": "codex-collab",
   "displayName": "Codex Collaboration",
-  "description": "Task-driven Gemini + OpenAI Codex multi-model collaboration for Antigravity: small tasks solo, unbiased dual-proposal planning, difficulty-based model selection, isolated worktree execution, two-tier adversarial review with 2-round stop-loss, and mechanical error-ratchet verification across Windows (WSL2), macOS, and Linux.",
-  "version": "1.1.0",
+  "description": "Task-driven Gemini + OpenAI Codex multi-model collaboration for Antigravity with a built-in side-pane control panel, 3 switchable modes (balanced / codex-first thin dispatch / quota-auto), automatic dual-side 5h/7d quota tracking, unbiased dual-proposal planning, and two-tier adversarial review across Windows (WSL2), macOS, and Linux.",
+  "version": "1.2.0",
   "author": {
     "name": "ct5ctl",
     "url": "https://github.com/ct5ctl"
@@ -14,8 +14,8 @@
   },
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Collaborate with Codex on this feature: run an unbiased plan check and let me pick the Codex model tier",
-    "Run a two-tier adversarial Codex review on my uncommitted changes (blocking issues with trigger paths only)",
-    "Debug this stubborn issue with Codex: cross-check root-cause hypotheses and lock the fix with a regression test"
+    "Open the Codex Collab control panel to view live quotas and switch collaboration modes",
+    "Switch to Codex-First (Thin Dispatch) mode so Codex handles medium+ tasks and saves Antigravity quota",
+    "Run a two-tier adversarial Codex review on my uncommitted changes (blocking issues with trigger paths only)"
   ]
 }

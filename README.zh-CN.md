@@ -1,38 +1,31 @@
-# Codex Collaboration — Google Antigravity 双模型协同插件
+# Codex Collaboration — Google Antigravity 双模型协同与额度面板插件
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
-一个轻量、透明、全平台兼容的 **Google Antigravity** 插件，让 **Gemini（主智能体）** 与本地 **OpenAI Codex CLI** 以结构化方式高效协同工作。
+一个轻量、透明、全平台兼容的 **Google Antigravity** 插件，让 **Gemini（主智能体）** 与本地 **OpenAI Codex CLI** 结构化协同工作，并内置**右侧辅助栏可视化控制面板（MCP App）**、**三种可一键切换的协同模式**和**双边全自动本地额度追踪**。
 
 ## 核心特性
 
-- **大小任务自动路由**：小任务（单/双文件改动、常规排错、脚本与日志查看）由 Gemini 直接极速完成；成块独立大模块、核心算法、疑难 Bug 或你主动要求协同时自动启动双模型协作。
-- **计划确认 + 按难度选模型（一次问完）**：每次新调用 Codex 前，Gemini 会把「简短计划与分工」和「3~4 档 `(模型, 推理强度)` 选项（标出质量与性价比均衡的推荐档）」合并在**同一条交互卡片**中让你确认。
-- **无偏见独立双方案（`--preset plan`）**：重大架构决策时只给 Codex 喂用户原始需求和核实后的代码背景，不喂 Gemini 草稿，避免互相附和；标记 `[SPECULATION]` 的推测必须查实后才进方案。
-- **两级对抗式审查 + 2 轮止损（`--preset review`）**：严格区分**阻断项**（必须说清具体触发路径）与**非阻断建议**，最多审查 2 轮即交由人类拍板，防止无限返工；修完真实 Bug 优先用单测/类型检查机械化锁死防复发。
-- **任务驱动的自适应工作流**：
-  - **常规大任务（功能开发 / 重构）**：按任务特性灵活选择「Gemini 规划验收 + Codex `edit` 实现」或「Gemini 实现 + Codex `review` 对抗式审查」。
-  - **核心算法 / 科研实验 / 疑难 Bug**：无偏见方案/根因 `ask` 互审（`plan`/`debug` 预设）→ 单写者实现 + 冒烟测试 → 跨模型两级 `review` 复审。
-- **真正全平台零配置**：
-  - **Windows**：默认自动调用本机默认 **WSL2** 发行版内的 Codex CLI（彻底避开 PowerShell 转义、UTF-8 编码和 Windows 依赖问题），自动互转 Windows/WSL 路径；也支持 `-NativeWindows` 走原生 Windows。
-  - **macOS / Linux**：直接原生调用本地 `codex` CLI，纯 Python 3 标准库实现，零第三方依赖。
-- **多轮续聊与防粗心护栏**：派活前强制核实前提、自动提取 `thread_id` 支持 `resume` 复用缓存、支持 `--worktree` 隔离修改、自动将 Codex 晦涩报告翻译成清晰结论，所有调用记录至 `~/.codex/antigravity-runs/history.jsonl`。
+- **右侧常驻控制面板 + 3 种协同模式一键切换**：
+  随时在 Antigravity 右侧辅助栏（`+` 菜单 → **Codex Collab**）或左侧导航栏打开面板，一键切换模式（全局持久化，并通过官方 `updateModelContext` 在下一条消息上自动同步）：
+  1. **`balanced`（默认 · 均衡/质量优先）**：小活 Gemini 秒完，大活、核心算法和疑难 Bug 按任务特性选最佳分工。
+  2. **`codex-first`（省反重力 · 薄调度 Thin Dispatch）**：中大型任务（`>1 文件` / `>30 行` / 多步调试）一律交由 Codex 在沙箱内自行读码、修改、跑测并返回简短回执；Gemini 不通读大仓、不逐行重读全量 Diff，最大化节省 Antigravity 额度。
+  3. **`quota-auto`（智能额度均衡）**：自动对比 Codex 5h/7d 实时剩余与重置倒计时、以及 Antigravity 自动追踪的 5h/7d 加权消耗（按 `剩余% ÷ 距刷新小时数` + `85%/90%` 防撞墙阈值），动态偏向余量更足或快刷新的一方。
+- **双边全自动本地额度追踪（零手工报数、零后台轮询风控）**：
+  - **OpenAI Codex**：自动读取本地 `~/.codex/sessions/` 最新官方 `rate_limits` 快照（Windows 下同时扫描 WSL2 与 Windows 桌面版取最新），精准获取 5 小时/7 天剩余百分比与重置倒计时。
+  - **Google Antigravity**：增量扫描近 7 天本地 `transcript.jsonl` 里的精确逐轮 `model` + `input` / `cache_read` / `output` Token 数据，并搭配官方 `Stop` 生命周期 Hook（`hooks.json`）在触发限流时自动反推校准账号容量上限。
+- **计划确认 + 按难度选模型（一次问完）**：每次新调用 Codex 前，把「简短计划 + 当前模式/额度状态 + 分工 + 3~4 档 `(模型, 推理强度)` 选项」合并在一次交互中确认。
+- **无偏见独立双方案（`--preset plan`）**：重大架构决策只给 Codex 喂用户原始需求和已核实的代码背景，不喂 Gemini 草稿，未核实假设标 `[SPECULATION]`。
+- **两级对抗式审查 + 2 轮止损（`--preset review`）**：严格区分**阻断项**（必附精确 `file:line` 与触发路径）与**非阻断建议**，最多审查 2 轮即交由人拍板，修完真实 Bug 优先加测试锁死。
+- **全平台零运行依赖**：纯 Python 3 标准库 + 纯 Node.js 标准库 + 预打包单文件 HTML 面板（`ui/dashboard.html`），**终端用户 0 `pip install`、0 `npm install`**。
 
 ## 前置准备
 
 1. 已安装 **Google Antigravity**（App / IDE / `agy` CLI）。
-2. 已安装并登录 **OpenAI Codex CLI**：
-   - **Windows 用户（推荐装在 WSL2 默认发行版内）**：
-     ```bash
-     npm install -g @openai/codex@latest
-     codex login
-     ```
-   - **macOS / Linux 用户**：
-     ```bash
-     npm install -g @openai/codex@latest
-     codex login
-     ```
-3. 已具备 **Python 3**（仅用标准库，无需 `pip install` 任何依赖）。
+2. 已安装 **Node.js 18+**（用于运行零依赖 MCP 面板服务与 `Stop` Hook）及 **Python 3**（标准库，无需额外 pip 包）。
+3. 已安装并登录 **OpenAI Codex CLI**：
+   - **Windows 用户（推荐装在 WSL2 默认发行版内）**：`npm install -g @openai/codex@latest && codex login`
+   - **macOS / Linux 用户**：`npm install -g @openai/codex@latest && codex login`
 
 ## 安装方式
 
@@ -42,7 +35,6 @@ agy plugin install https://github.com/ct5ctl/antigravity-codex-collab
 ```
 
 ### 方式二：Antigravity App / IDE 全局安装
-将仓库克隆到 Antigravity 全局插件目录即可：
 
 **Windows (PowerShell)：**
 ```powershell
@@ -54,29 +46,25 @@ git clone https://github.com/ct5ctl/antigravity-codex-collab.git "$env:USERPROFI
 git clone https://github.com/ct5ctl/antigravity-codex-collab.git ~/.gemini/config/plugins/codex-collab
 ```
 
-安装完成后新开对话即可自动生效，也可在 Antigravity 左侧 **Customizations → Installed** 页面一键启停。
+安装完成后即可在 **Customizations → Installed** 查看并启停；点击右侧辅助栏 `+` 菜单选择 **Codex Collab**（或在对话中说“打开 Codex Collab 面板”）即可常驻使用。
 
 ## 日常使用示例
 
-全程只需用自然语言和 Antigravity (Gemini) 交流：
-
-- *“协同开发这个新模块：先给我计划，并让我选一下 Codex 的模型档位。”*
-- *“用 Codex 对我当前未提交的代码做一次对抗式审查，重点查算法逻辑和边界条件。”*
-- *“这个报错查了两轮还没定位，先和 Codex 做一次根因会诊再动手改。”*
-- 任何时候想亲自接手某个 Codex 线程，直接在终端（或 WSL2）运行 `codex resume <thread_id>` 即可无缝接管。
+- *“打开 Codex Collab 控制面板，看看两边剩余额度。”*
+- *“切到省反重力模式（codex-first），接下来的中等改动主要让 Codex 干。”*
+- *“开启智能额度均衡模式，按两边余量和刷新时间帮我安排这次开发。”*
+- *“用 Codex 对未提交代码做一次对抗式审查，重点查算法逻辑和边界条件。”*
+- 任何时候在终端运行 `codex resume <thread_id>` 均可亲自接管对应线程。
 
 ### 可选环境变量（Windows）
-- 如本机装了多个 WSL 发行版，可用环境变量指定目标发行版（默认使用系统默认发行版）：
-  ```powershell
-  $env:CODEX_WSL_DISTRO = "Ubuntu-24.04"
-  ```
+- `$env:CODEX_WSL_DISTRO = "Ubuntu-24.04"`：指定目标 WSL2 发行版（默认使用系统默认发行版）。
+- 传 `-NativeWindows` 给 `invoke-codex.ps1` 可改用原生 Windows `codex`。
 
 ## 运行单元测试
 
-仓库自带零依赖标准库单元测试（覆盖路径转换、Preset 注入、JSONL 解析与错误兜底）：
-
 ```bash
 python3 -m unittest discover -s tests -v
+node --test tests/test_quota_and_mcp.mjs
 ```
 
 ## 开源协议

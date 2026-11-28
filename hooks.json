@@ -1,0 +1,11 @@
+{
+  "codex-collab-quota-calibrator": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/track_limit.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}
