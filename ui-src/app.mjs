@@ -173,32 +173,32 @@ function renderWeeklyCalls(weekly) {
 function renderCodexWindow(title, window) {
   if (!window) return renderBarRow(title, null, "", "等待采样");
   if (window.expired) return renderBarRow(title, null, "", "窗口已刷新，等待下次调用采样");
-  return renderBarRow(title, window.usedPercent, `剩 ${window.remainingPercent}%`, formatReset(window.hoursUntilReset));
+  return renderBarRow(title, window.remainingPercent, `剩 ${window.remainingPercent}%`, formatReset(window.hoursUntilReset));
 }
 
 function renderGeminiWindow(title, window) {
   if (!window) return renderBarRow(title, null, "", "等待采样");
   if (window.anchored) {
-    return renderBarRow(`Gemini ${title}`, window.usedPercent, `剩 ${window.remainingPercent}%`,
+    return renderBarRow(`Gemini ${title}`, window.remainingPercent, `剩 ${window.remainingPercent}%`,
       formatReset(window.hoursUntilNextRelease));
   }
   const duration = formatHours(window.hoursUntilNextRelease);
   const usage = window.calls
     ? `${window.calls} 次 · ${formatTokens(window.weightedTokens)} 加权${title === "5h" && duration ? ` · ${duration}后开始释放` : ""}`
     : "窗口内暂无消耗";
-  return renderBarRow(`Gemini ${title} 估算`, window.usedPercent, `约剩 ${window.remainingPercent}%`, usage);
+  return renderBarRow(`Gemini ${title} 估算`, window.remainingPercent, `约剩 ${window.remainingPercent}%`, usage);
 }
 
-function renderBarRow(title, usedPct, rightText, subText) {
-  const pct = Math.max(0, Math.min(100, usedPct ?? 0));
-  const color = pct >= 85 ? "bar-danger" : pct >= 65 ? "bar-warn" : "bar-ok";
+function renderBarRow(title, remainingPct, rightText, subText) {
+  const pct = Math.max(0, Math.min(100, remainingPct ?? 0));
+  const color = pct <= 15 ? "bar-danger" : pct <= 35 ? "bar-warn" : "bar-ok";
   return `
     <div class="bar-row">
       <div class="bar-head">
         <span class="bar-label">${escapeHtml(title)}</span>
         ${rightText ? `<span class="bar-val">${escapeHtml(rightText)}</span>` : ""}
       </div>
-      ${usedPct == null ? "" : `<div class="bar-track" aria-hidden="true"><div class="bar-fill ${color}" style="width:${pct}%"></div></div>`}
+      ${remainingPct == null ? "" : `<div class="bar-track" aria-hidden="true"><div class="bar-fill ${color}" style="width:${pct}%"></div></div>`}
       <p class="bar-sub">${escapeHtml(subText)}</p>
     </div>
   `;

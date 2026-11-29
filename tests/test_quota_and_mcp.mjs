@@ -1182,7 +1182,7 @@ test("UI attaches a single-turn override, preserves mode notices, and only copie
   assert.equal(app.phraseLabel(custom), "<span>无短码</span>");
 });
 
-test("UI quota rows format unknown and elapsed reset windows without overstating remaining quota", () => {
+test("UI quota bars reflect remaining quota and preserve unsampled and expired states", () => {
   const src = fs.readFileSync(path.join(REPO_ROOT, "ui-src", "app.mjs"), "utf8");
   const { formatReset, renderCodexWindow, renderGeminiWindow } = vm.runInNewContext(
     src.slice(src.indexOf("const MODES"), src.indexOf("// Register handlers")) +
@@ -1191,6 +1191,22 @@ test("UI quota rows format unknown and elapsed reset windows without overstating
   );
   for (const hours of [undefined, null, 0, -1, NaN]) assert.equal(formatReset(hours), "即将刷新");
   assert.equal(formatReset(0.5), "30分钟后刷新");
+  for (const [renderWindow, title, remainingPercent, color, anchored] of [
+    [renderCodexWindow, "5h", 94, "bar-ok"],
+    [renderCodexWindow, "7d", 15, "bar-danger"],
+    [renderGeminiWindow, "5h", 16, "bar-warn", true],
+    [renderGeminiWindow, "7d", 35, "bar-warn", false],
+    [renderGeminiWindow, "7d", 36, "bar-ok", false],
+  ]) {
+    const row = renderWindow(title, { usedPercent: 100 - remainingPercent, remainingPercent, anchored });
+    assert.ok(row.includes(`剩 ${remainingPercent}%`));
+    assert.ok(row.includes(`class="bar-fill ${color}" style="width:${remainingPercent}%"`), row);
+  }
+  for (const renderWindow of [renderCodexWindow, renderGeminiWindow]) {
+    const unsampled = renderWindow("5h", null);
+    assert.match(unsampled, /等待采样/);
+    assert.doesNotMatch(unsampled, /bar-track/);
+  }
   const expired = renderCodexWindow("7d", { expired: true, usedPercent: 0, remainingPercent: 100 });
   assert.match(expired, /窗口已刷新，等待下次调用采样/);
   assert.doesNotMatch(expired, /100%|bar-track/);
