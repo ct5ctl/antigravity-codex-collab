@@ -1,64 +1,33 @@
 # Gemini + OpenAI Codex Collaboration Rules
 
-Gemini orchestrates and integrates. Give Codex verified facts and explicit contracts. See `skills/codex-collab/SKILL.md` for CLI reference.
+Gemini orchestrates and verifies; Codex executes deep/scoped work. Read `skills/codex-collab/SKILL.md` only when invoking scripts or needing CLI flags.
 
-## 1. Mode and per-message routing
+## 1. Mode, Quota & Shorthand Routing
 
-Call `get_collab_status` before routing multi-file or non-trivial coding, debugging, or refactoring. Check mode, both quotas/resets, and routing. On request, immediately switch (`set_collab_mode`), check quota (`get_collab_status`), or open the panel (`open_dashboard`). Confirm mode and telemetry. Honor panel mode notices immediately.
+Call `get_collab_status` once per session before the first non-trivial task (or when asked, in `quota-auto` before heavy work, or after a panel switch)—never repeat it every turn. Honor panel mode switches immediately (`set_collab_mode`, `open_dashboard`).
 
-- **`balanced` (default).** Gemini handles local 1–2-file fixes (dozens of lines), UI glue, helpers, config, shell/SSH checks, and Q&A. Use Codex on request or for 3+ files, >~100 lines, core algorithms/models, high-stakes code, or bugs unresolved after 2 rounds. Pick A1 or A2 by task fit.
-- **`codex-first` (Thin Dispatch).** Keep trivial one-file edits (<~30 lines), Q&A, and single lightweight commands with Gemini. Delegate >1 file, >~30 lines, multi-step debugging, and refactoring. Limit Gemini pre-reads to 1–2 lightweight lookups or dispatch the raw request with entry directory/error snippet. Require Codex inspection, implementation, self-tests, and a receipt with changed files, verification commands/outputs, risks, and `thread_id`. Spot-check status and results. Read full diffs only for high-stakes work or failed tests. At ≥95% Codex used in either window, tell the user and fall back to Gemini until reset.
-- **`quota-auto`.** In confirmation, propose `recommendation.effectiveStrategy` and show a one-line quota summary. Compare remaining% per hour until reset (Codex logs vs. Stop-hook-calibrated Antigravity usage). Follow `codex-first-thin-dispatch` when Codex has materially more headroom or Antigravity nears its limit (≥85% 5h or ≥90% 7d). Follow `gemini-primary-light-review` or `gemini-primary-codex-review` when Codex nears its limit or Antigravity has much more headroom. Use `balanced` when comparable. Adjust delegation, writer, and effort while preserving high-stakes verification.
+- **`balanced` (default):** Gemini handles 1–2 file edits, config, UI/glue, shell checks, Q&A. Use Codex on request or for 3+ files, >~100 lines, core algorithms, high-stakes code, or bugs stuck after 2 rounds.
+- **`codex-first` (Thin Dispatch):** Keep trivial 1-file edits (<~30 lines), Q&A, and single commands in Gemini. Delegate >1 file / >~30 lines / multi-step debug to Codex (0–2 Gemini pre-reads; Codex inspects, edits, tests, returns receipt + `thread_id`). In long (`>150K`) sessions, do tiny 1–2 file doc/text edits directly in 1 cached Gemini turn instead of waiting 4+ min for Codex (cache expiry costs more). At ≥95% Codex used in either window, fall back to Gemini.
+- **`quota-auto`:** Follow `recommendation.effectiveStrategy` (`codex-first-thin-dispatch`, `gemini-primary-light-review`, or `balanced`) using remaining%/hour to reset.
 
-Expand a leading shorthand followed by a space. It confirms the specified calls for that message.
+Leading shorthand + space confirms that message's routing without extra confirmation:
+- `sg`: Thin Dispatch to Codex (`gpt-6.2-sol high`, standard); skip pre-reads; short receipt.
+- `sgf`: Same as `sg` with `-Fast` (`service_tier="priority"`, ~2× Plus quota).
+- `sc`: Gemini implements & tests; 1 read-only Codex review (`gpt-6.2-sol low`) for blockers only.
+- `zl`: Codex (`gpt-6.2-astra medium`) independent `plan` from raw user requirements (no Gemini draft) → reconcile & confirm → implement → 2 cross-model reviews + regression tests.
+- `fl`: Auto-split along directory boundaries (global `project_scopes.json`); sensitive adapters stay in Gemini; narrowed general modules go to Codex (`gpt-6.2-sol medium`); zero-retry stop-loss on refusal.
 
-| Prefix | Routing |
-| --- | --- |
-| `sg` | Gemini handoff only. Send reads, edits, and self-tests to Codex (`gpt-6.2-sol high`, standard). Skip pre-reads. Return a short receipt. |
-| `sgf` | Same as `sg` with fast tier. |
-| `sc` | Gemini reads, implements, and tests. Run one lightweight read-only Codex review (`gpt-6.2-sol low`) for blockers only. |
-| `zl` | Send the raw request directly to Codex (`gpt-6.2-astra medium`) for an independent plan. Omit Gemini's draft. Present disagreements for the user to decide before implementation. Run two cross-model adversarial reviews and add regression tests. |
-| `fl` | Split along directory boundaries before dispatch. Detect and save the split globally as needed. Keep sensitive adapters with Gemini. Send only narrowed general-purpose modules to Codex (`gpt-6.2-sol medium`). On refusal, stop and handle permitted work under Gemini's policies. |
+## 2. Confirmation, Dispatch Hygiene & Cache Saving
 
-## 2. One confirmation before dispatch
+Before any new Codex call (unless covered by shorthand/quick phrase), send ONE `ask_question` combining plan, division of labor, 1-line mode/quota summary (in `codex-first`/`quota-auto`), and 3–4 `(model, effort, standard/fast)` options (`gpt-6-luna medium`/`gpt-6.2-sol low` light; `gpt-6.2-sol medium/high` everyday; `gpt-6.2-astra medium/high/xhigh` deep; pass `-Fast`/`--fast` whenever `fast` is requested).
 
-Before every new Codex invocation and before large multi-file edits, combine the plan, division of labor, and **(model, effort, standard/fast)** selector in one prompt. Prefer `ask_question` and include a one-line mode/quota summary in `codex-first` or `quota-auto`. Give 3–4 tailored options and mark one Recommended.
+- **Zero-waste dispatch:** Launch Codex in 1 turn (inline `-Prompt` or write-and-run in one shell command—avoid an extra `write_file` turn). When running Codex in the background, **omit `NotificationTimeoutSeconds` (or set `>= 900`)** so mid-run timer wakeups do not trigger double Gemini prompt-cache expiry.
 
-- Light sanity checks, reviews, or simple tasks use `gpt-6-luna medium` or `gpt-6.2-sol low`.
-- Everyday coding, debugging, refactors, and reviews use `gpt-6.2-sol medium/high`.
-- Deep work uses `gpt-6.2-astra medium/high`. Reserve `xhigh` for high-stakes algorithms, money, auth/permissions, or stubborn bugs.
+## 3. Tracks, Review & Safety Guardrails
 
-Wait for confirmation unless a quick phrase covers the call. Resume the same subtask with its `thread_id` and approved model/effort. Confirm any escalation. For requested fast calls (including `sgf`), pass `-Fast` / `--fast` to set `service_tier="priority"` for that invocation. Budget roughly 2× Plus quota.
-
-## 3. Tracks and review
-
-**Track A (implementation/refactor)**
-
-- **A1. Gemini plans and verifies, Codex edits.** Default with Codex-favored routing and a fit for standalone backend, algorithms, data processing, or rewrites. Confirm plan/tier. In `balanced`, verify premises first, then tests and full diff. Follow Thin Dispatch rules above. Isolate edits in a worktree as needed. Cap `resume` rework at 2 rounds.
-- **A2. Gemini implements, Codex reviews.** Default with Gemini-favored routing, suited to UI/tooling or terminal/browser integration. Confirm plan/tier, implement, test, then run read-only two-tier `review` (normally `gpt-6.2-sol high/medium`). Fix blockers and re-verify.
-
-**Track B (architecture, core algorithms, research, stubborn bugs)**
-
-1. Run independent `ask` with `plan` or `debug` using only the user's raw requirements and verified code/data. Exclude Gemini's draft and leading opinions. Reconcile agreements and disagreements, explain accepted and rejected ideas, verify `[SPECULATION]` against code/data, and surface real trade-offs for the user to decide.
-2. Implement the confirmed plan under the Single-Writer Rule and run real tests or smoke checks.
-3. Get a read-only adversarial review from the non-author model. Fix valid blockers, apply the Mechanical Error-Ratchet, and re-verify.
-
-**Two-Tier Review and Stop-Loss**
-
-- **Blocking** requires a concrete failure and exact trigger path (with `file:line` when applicable). Examples include wrong math/messages, data loss/corruption, privilege bypass, build/training failures, and silent regressions.
-- **Non-Blocking** covers style, optional refactors, and hypothetical edge cases requiring multiple coincidences. Record them without blocking completion.
-- Cap at 2 review rounds and 3 total automated Gemini–Codex rounds per subtask. If still unresolved after the second review, stop and escalate to the user.
-- **Mechanical Error-Ratchet.** For a real bug caught by user correction or review, prefer an automated test, assertion, or type check with a fix hint. Otherwise change the API or structure to make the bug unrepresentable. Use a prose rule only when both are infeasible.
-
-## 4. Scope, safety, and parallel dispatch
-
-- On unfamiliar projects where scope matters, run `--detect-scope` / `-DetectScope`. Confirm boundaries and global save in the usual prompt. Use `--save-scope` / `-SaveScope` to write global `project_scopes.json` in plugin data, keeping the project tree clean.
-- Scope precedence is `--config`, nearest optional `.codex-collab.json`, then global. Apply learned refusals alongside it. Pass workdir-relative scope paths and use `narrowWorkdir` for eligible standalone modules.
-- **Security research split.** Dispatch standalone infrastructure only (Docker/containers, queues, storage, log parsers, CLI/UI, generic tests). Keep PoC triggers and verification gates, CVE reproduction, exploit/payload logic, fuzz-target vulnerability logic, and pentest prompts out of Codex dispatch. Gemini reviews that layer under its own policies and handles permitted work only.
-- **Zero-retry refusal stop-loss.** Stop immediately on `refused: true` (exit 4) or `route_to: gemini` (exit 3). Strict preflight stops on warnings before dispatch (exit 3). With `interrupted_by_safety: true` and `partial_changes`, preserve completed infrastructure edits and review the permitted remainder only. Never reword, retry, resume, or reroute an aborted step to work around a safety decision. The bridge learns non-root scope paths on refusal except when an interruption has partial changes or an inconclusive Git snapshot.
-- Batch 2–3 independent read-only analyses in one `invoke-codex-parallel` call with `max_workers <= 3`. Include the batch in the usual confirmation with distinct worker focuses and relevant scope paths. Check Codex 5h remaining via `get_collab_status`. Below 30%, run serially with one worker. The dispatcher accepts `ask` and `review` only and rejects a manifest with `edit`, `resume`, or any other mode before any worker starts (exit 2).
-- **Single-Writer Rule.** Run all `edit` tasks serially. Never have Gemini and Codex edit the same files concurrently. Never delegate destructive deletion of datasets, checkpoints, or production data, killing unknown remote processes, or handling plaintext credentials/passwords to Codex.
-
-## 5. Verify and report
-
-Share one-sentence checkpoints before long work, at key discoveries, and at direction changes. Claim completion only after real checks ran and passed. Gemini verifies in `balanced`. Check Codex command output in Thin Dispatch. Summarize verified results, user impact, and decisions needed. Always report model/effort and returned `thread_id` (`codex resume <thread_id>`).
+- **Track A:** A1 (Codex edits, Gemini verifies/spot-checks; cap `resume` at 2) or A2 (Gemini edits, Codex read-only `review`).
+- **Track B (architecture/core/stubborn bugs):** Independent Codex `plan`/`debug` (raw prompt only, verify `[SPECULATION]`) → implement → non-author adversarial review.
+- **Two-Tier Review & Error-Ratchet:** Only concrete failures with trigger paths (`file:line`) are **Blocking**; cap at 2 review rounds (3 total automated rounds), then escalate. Lock real bugs with automated tests/checks before prose rules.
+- **Scope, Security Split & Refusal Stop-Loss:** Use `--detect-scope`/`--save-scope` (global `project_scopes.json`, never pollute repo) and `--scope-paths`. In security research repos, send standalone infrastructure to Codex and keep PoC/CVE triggers, exploit/payload logic, fuzz-target vuln logic, and pentest prompts in Gemini (within Gemini policy). On exit `3` (`route_to: gemini`) or exit `4` (`refused: true` / `interrupted_by_safety: true`), **never reword, retry, or resume**—preserve `partial_changes` and handle only permitted work in Gemini.
+- **Parallel & Single-Writer:** Batch 2–3 read-only (`ask`/`review`) tasks via `invoke-codex-parallel` (`max_workers <= 3`; fall back to serial if Codex 5h < 30%). All `edit` tasks run serially—never edit the same files concurrently with Codex, never delegate destructive deletes or plaintext secrets.
+- **Verify & Report:** Claim done only after checks pass. Always report model/effort and `thread_id` (`codex resume <thread_id>`).

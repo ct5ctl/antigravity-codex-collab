@@ -130,9 +130,9 @@ test("weekly Codex history resets only for exact zero usage or an expired window
   }
 });
 
-test("always-loaded collaboration rules stay within 9000 characters", () => {
+test("always-loaded collaboration rules stay within 4500 characters", () => {
   const rules = fs.readFileSync(path.join(REPO_ROOT, "rules", "AGENTS.md"), "utf8").replaceAll("\r\n", "\n");
-  assert.ok([...rules].length <= 9000, `rules/AGENTS.md is ${[...rules].length} characters`);
+  assert.ok([...rules].length <= 4500, `rules/AGENTS.md is ${[...rules].length} characters`);
 });
 
 test("MCP status summarizes strategy, both quota windows, weekly calls, and Codex tier compactly", (t) => {

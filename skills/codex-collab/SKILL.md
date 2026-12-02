@@ -22,7 +22,13 @@ This plugin bundles a zero-dependency MCP App server (`codex-collab-panel`) with
 - **`get_collab_status`**: Fast local read returning active mode, Codex real 5h/7d remaining quotas & reset countdowns, auto-tracked Antigravity 5h/7d weighted usage, and dynamic routing recommendation.
 - **`set_collab_mode`**: Switches and persists the active mode (`balanced` | `codex-first` | `quota-auto`).
 
-Always call `get_collab_status` before routing non-trivial tasks so you follow the active mode (`balanced`, `codex-first` Thin Dispatch, or `quota-auto`).
+Call `get_collab_status` once per session before routing the first non-trivial task (or when the user asks, after a panel switch, or before a heavy `quota-auto` batch) so you follow the active mode without burning extra turns repeating status calls.
+
+## Gemini Quota & Prompt-Cache Hygiene
+
+- **Single-turn dispatch**: For short/medium briefs, pass `-Prompt` directly or write the temp prompt file and launch `invoke-codex` in the **same** shell command instead of spending a separate `write_file` turn.
+- **Avoid mid-run timeout wakeups**: Codex `high` runs often take 4–8 minutes (longer than Gemini's ~3–5 minute prompt-cache TTL). When backgrounding `invoke-codex`, **omit `NotificationTimeoutSeconds` (or set `>= 900`)** so Antigravity wakes Gemini once on completion instead of causing two full uncached context re-bills.
+- **Long-session threshold**: In `>150K`-token sessions, handle tiny 1–2 file text/doc/config edits directly in 1 cached Gemini turn rather than waiting 4+ minutes for Codex.
 
 ## Helper Scripts (Codex CLI Execution)
 
